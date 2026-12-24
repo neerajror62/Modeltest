@@ -78,3 +78,75 @@ impl BackupGate {
         })
     }
 }
+
+impl BackupGate {
+    /// Stages a unique byte-for-byte backup for a validated existing file.
+    /// The caller retains this snapshot until the batch is finalized.
+    pub(crate) fn stage_existing(
+        &self, guard: &PathGuard, target: &Path, expected: &[u8],
+    ) -> std::io::Result<tempfile::NamedTempFile> {
+        use std::io::Write;
+        checked_existing(guard, target, expected)?;
+        let check = guard.check_path(&self.backups_dir.to_string_lossy());
+        if !check.allowed || Path::new(&check.canonical_path) != self.backups_dir {
+            return Err(std::io::Error::other("Invalid backup directory"));
+        }
+        let mut backup = tempfile::Builder::new().prefix("batch-backup-").tempfile_in(&self.backups_dir)?;
+        if !guard.check_path(&backup.path().to_string_lossy()).allowed {
+            return Err(std::io::Error::other("Backup blocked"));
+        }
+        backup.write_all(expected)?;
+        backup.as_file().sync_all()?;
+        Ok(backup)
+    }
+}
+
+fn checked_existing(guard: &PathGuard, target: &Path, expected: &[u8]) -> std::io::Result<fs::Metadata> {
+    use std::io::Read;
+    let check = guard.check_path(&target.to_string_lossy());
+    if !check.allowed || Path::new(&check.canonical_path) != target {
+        return Err(std::io::Error::other("Target is unavailable"));
+    }
+    let file = fs::File::open(target)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        return Err(std::io::Error::other("Target changed"));
+    }
+    let mut actual = Vec::new();
+    file.take(expected.len().saturating_add(1) as u64).read_to_end(&mut actual)?;
+    if actual != expected { return Err(std::io::Error::other("Target changed")); }
+    Ok(metadata)
+}
+
+/// Shared patch gate primitive: guarded compare followed by an atomic replacement.
+pub(crate) fn replace_existing(
+    guard: &PathGuard, target: &Path, expected: &[u8], replacement: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let metadata = checked_existing(guard, target, expected)?;
+    let dir = target.parent().ok_or_else(|| std::io::Error::other("Target has no parent"))?;
+    let mut tmp = tempfile::Builder::new().prefix(".winengine-patch-").tempfile_in(dir)?;
+    if !guard.check_path(&tmp.path().to_string_lossy()).allowed {
+        return Err(std::io::Error::other("Patch blocked"));
+    }
+    tmp.write_all(replacement)?;
+    tmp.as_file().set_permissions(metadata.permissions())?;
+    tmp.as_file().sync_all()?;
+    checked_existing(guard, target, expected)?;
+    tmp.persist(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+impl BackupGate {
+    /// Atomic compare-and-replace for an existing editor file, after preserving
+    /// a private recovery copy. Checks the reviewed content again before writing.
+    pub fn save_reviewed_existing(
+        &self, guard: &PathGuard, target: &Path, expected: &[u8], replacement: &[u8],
+    ) -> std::io::Result<()> {
+        let backup = self.stage_existing(guard, target, expected)?;
+        // Keep the recovery copy before replacing the target. A failed write may
+        // leave an unused backup, but never a mutation without a backup.
+        backup.keep().map_err(|e| e.error)?;
+        replace_existing(guard, target, expected, replacement)
+    }
+}

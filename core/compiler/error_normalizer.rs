@@ -31,7 +31,7 @@ pub fn normalize_diagnostics(raw_output: &str, lang: &str) -> Vec<NormalizedErro
                 continue;
             }
         }
-        if let Some(re) = &gen_re {
+        if let Some(cap) = gen_re.as_ref().and_then(|re| re.captures(line)) {
             out.push(NormalizedError {
                 file: cap[1].trim().into(),
                 row: cap[2].parse().unwrap_or(0),

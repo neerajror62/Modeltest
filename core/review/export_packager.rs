@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const EXCLUDED_SEGMENTS: &[&str] = &[
+    "local_paths/chat_memory",
+    "local_paths/batch_plans",
     "local_paths/rom_cache",
     "local_paths/backups",
     "local_paths/cleanup_logs",

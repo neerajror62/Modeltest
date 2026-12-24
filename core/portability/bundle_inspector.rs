@@ -15,6 +15,8 @@ const ALLOWED_TARGET_PREFIXES: &[&str] = &[
 
 const FORBIDDEN_TARGET_SEGMENTS: &[&str] = &[
     "sources",
+    "local_paths/chat_memory",
+    "local_paths/batch_plans",
     "local_paths/restricted_paths.json",
     "local_paths/transfers",
     "local_paths/quarantine",

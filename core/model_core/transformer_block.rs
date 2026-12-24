@@ -1,6 +1,11 @@
 //! Phase 20 — Modular frozen-weight transformer block step with reusable bounded scratch buffers.
 //! All weight slices are strictly immutable (`&[f32]`); zero in-place weight mutations allowed.
 
+use crate::attention_planner::LayerAttention;
+use crate::fusion_kernels::{
+    norm_activation, project, swiglu_in_place, Activation, NormActivation,
+};
+use crate::tensor_layout::{LayoutError, MemoryTier, RamAccounted};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{compiler_fence, Ordering};
 
@@ -81,37 +86,17 @@ impl ScratchBuffers {
     }
 }
 
-#[inline]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
-/// Numerically stable RMSNorm over a hidden state slice.
+/// RMSNorm over a hidden state slice using the reusable output buffer.
 pub fn rms_norm(input: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) -> Result<(), String> {
-    if input.len() != gamma.len() || input.len() != out.len() || input.is_empty() {
-        return Err("RMSNorm dimension mismatch.".to_string());
-    }
-    let mean_sq = input.iter().map(|v| v * v).sum::<f32>() / (input.len() as f32);
-    let inv_rms = 1.0 / (mean_sq + eps).sqrt();
-    for ((dst, &x), &g) in out.iter_mut().zip(input.iter()).zip(gamma.iter()) {
-        *dst = x * inv_rms * g;
-    }
-    Ok(())
-}
-
-fn matvec_frozen(matrix: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
-    if matrix.len() != rows * cols || x.len() != cols || out.len() != rows {
-        return Err("Frozen projection dimension mismatch.".to_string());
-    }
-    for r in 0..rows {
-        let row = &matrix[r * cols..(r + 1) * cols];
-        let mut acc = 0.0f32;
-        for (&w, &v) in row.iter().zip(x.iter()) {
-            acc += w * v;
-        }
-        out[r] = acc;
-    }
-    Ok(())
+    norm_activation(
+        NormActivation {
+            epsilon: eps,
+            activation: Activation::Identity,
+        },
+        input,
+        gamma,
+        out,
+    )
 }
 
 /// Executes one frozen-weight transformer block step into `output` using reusable `scratch`.
@@ -121,6 +106,38 @@ pub fn run_transformer_block(
     input: &[f32],
     scratch: &mut ScratchBuffers,
     output: &mut [f32],
+) -> Result<(), String> {
+    forward(cfg, weights, input, scratch, output, None)
+}
+
+/// Immutable forward descriptor and borrowed, already-budgeted attention state.
+pub struct ForwardStep<'a> {
+    pub config: &'a TransformerBlockConfig,
+    pub attention: &'a LayerAttention,
+    pub pending_states: &'a [f32],
+    pub norm: NormActivation,
+}
+
+pub fn run_planned_transformer_block(
+    step: &ForwardStep<'_>,
+    weights: &FrozenBlockWeights<'_>,
+    input: &[f32],
+    scratch: &mut ScratchBuffers,
+    output: &mut [f32],
+) -> Result<(), String> {
+    if step.attention.plan().hidden_width() != step.config.hidden_dim {
+        return Err("Attention budget does not match the layer dimensions.".into());
+    }
+    forward(step.config, weights, input, scratch, output, Some(step))
+}
+
+fn forward(
+    cfg: &TransformerBlockConfig,
+    weights: &FrozenBlockWeights<'_>,
+    input: &[f32],
+    scratch: &mut ScratchBuffers,
+    output: &mut [f32],
+    planned: Option<&ForwardStep<'_>>,
 ) -> Result<(), String> {
     let h = cfg.hidden_dim;
     let f = cfg.ffn_dim;
@@ -137,23 +154,95 @@ pub fn run_transformer_block(
     }
 
     // 1. Pre-attention RMSNorm + frozen projection + residual add.
-    rms_norm(input, weights.attn_norm, cfg.rms_eps, &mut scratch.norm_buf)?;
-    matvec_frozen(weights.attn_out_proj, h, h, &scratch.norm_buf, &mut scratch.attn_buf)?;
+    let norm = planned.map_or(
+        NormActivation {
+            epsilon: cfg.rms_eps,
+            activation: Activation::Identity,
+        },
+        |step| step.norm,
+    );
+    norm_activation(norm, input, weights.attn_norm, &mut scratch.norm_buf)?;
+    if let Some(step) = planned {
+        step.attention
+            .attend_with_pending(
+                &scratch.norm_buf,
+                step.pending_states,
+                &mut scratch.attn_buf,
+            )
+            .map_err(|_| "Attention step exceeded its planned bounds.")?;
+        for (dst, &context) in scratch.norm_buf.iter_mut().zip(&scratch.attn_buf) {
+            *dst += context * 0.125;
+        }
+    }
+    project(
+        weights.attn_out_proj,
+        &scratch.norm_buf,
+        &mut scratch.attn_buf,
+    )?;
     for i in 0..h {
         output[i] = input[i] + scratch.attn_buf[i];
     }
 
     // 2. Pre-MLP RMSNorm + SwiGLU MLP step + residual add.
-    rms_norm(output, weights.ffn_norm, cfg.rms_eps, &mut scratch.norm_buf)?;
-    matvec_frozen(weights.mlp_gate_proj, f, h, &scratch.norm_buf, &mut scratch.gate_buf)?;
-    matvec_frozen(weights.mlp_up_proj, f, h, &scratch.norm_buf, &mut scratch.up_buf)?;
-    for i in 0..f {
-        scratch.gate_buf[i] = silu(scratch.gate_buf[i]) * scratch.up_buf[i];
-    }
-    matvec_frozen(weights.mlp_down_proj, h, f, &scratch.gate_buf, &mut scratch.mlp_buf)?;
+    norm_activation(norm, output, weights.ffn_norm, &mut scratch.norm_buf)?;
+    project(
+        weights.mlp_gate_proj,
+        &scratch.norm_buf,
+        &mut scratch.gate_buf,
+    )?;
+    project(weights.mlp_up_proj, &scratch.norm_buf, &mut scratch.up_buf)?;
+    swiglu_in_place(&mut scratch.gate_buf, &scratch.up_buf)?;
+    project(
+        weights.mlp_down_proj,
+        &scratch.gate_buf,
+        &mut scratch.mlp_buf,
+    )?;
     for i in 0..h {
         output[i] += scratch.mlp_buf[i];
+        if !output[i].is_finite() {
+            return Err("Residual exceeds numeric bounds.".into());
+        }
     }
 
     Ok(())
+}
+
+impl RamAccounted for ScratchBuffers {
+    fn memory_tier(&self) -> MemoryTier {
+        MemoryTier::ScratchArena
+    }
+    fn resident_bytes(&self) -> Result<u64, LayoutError> {
+        [
+            self.norm_buf.capacity(),
+            self.attn_buf.capacity(),
+            self.gate_buf.capacity(),
+            self.up_buf.capacity(),
+            self.mlp_buf.capacity(),
+        ]
+        .into_iter()
+        .try_fold(0u64, |bytes, len| {
+            u64::try_from(len)
+                .ok()
+                .and_then(|n| n.checked_mul(size_of::<f32>() as u64))
+                .and_then(|n| bytes.checked_add(n))
+                .ok_or(LayoutError::RamBudgetExceeded)
+        })
+    }
+}
+
+impl FrozenBlockWeights<'_> {
+    pub fn resident_bytes(&self) -> Option<u64> {
+        [
+            self.attn_norm.len(),
+            self.ffn_norm.len(),
+            self.attn_out_proj.len(),
+            self.mlp_gate_proj.len(),
+            self.mlp_up_proj.len(),
+            self.mlp_down_proj.len(),
+        ]
+        .into_iter()
+        .try_fold(0u64, |bytes, len| {
+            bytes.checked_add(u64::try_from(len).ok()?.checked_mul(4)?)
+        })
+    }
 }

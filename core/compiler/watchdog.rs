@@ -131,3 +131,15 @@ fn cleanup_artifacts(cwd: &Path, artifacts: &[&str]) -> Vec<String> {
     }
     removed
 }
+
+/// The hidden runner supplies bounded output and checks cancellation while the watchdog
+/// enforces a Phase 22 time budget without launching a second process.
+pub(crate) fn run_hidden_build(
+    guard: &crate::path_guard::PathGuard,
+    root: &Path,
+    mut request: crate::cmd_session::CmdSessionRequest,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> crate::cmd_session::CmdSessionResult {
+    request.timeout_ms = request.timeout_ms.clamp(250, 15_000);
+    crate::cmd_session::run_cmd_session(guard, root, &request, cancel)
+}

@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local chat snapshots
+/local_paths/chat_memory/*
+!/local_paths/chat_memory/.gitkeep
+
+/local_paths/batch_plans/*
+!/local_paths/batch_plans/.gitkeep

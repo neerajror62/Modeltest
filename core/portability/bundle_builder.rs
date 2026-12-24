@@ -21,6 +21,8 @@ const STRIPPED_SEGMENTS: &[&str] = &[
     "local_paths/journal",
     "local_paths/logs",
     "local_paths/models",
+    "local_paths/chat_memory",
+    "local_paths/batch_plans",
     "local_paths/restricted_paths.json",
     "restricted_paths.override.json",
     ".env",

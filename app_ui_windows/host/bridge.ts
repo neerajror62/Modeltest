@@ -1,8 +1,4 @@
-/**
- * Frontend-to-host bridge adapter.
- * Uses Tauri IPC on Windows desktop and falls back to the local preview host in browser mode.
- * Only UI-boundary-safe fields cross this contract.
- */
+/** Desktop workbench contract over embedded Tauri IPC. */
 
 export interface WorkspaceSummary {
   id: string;
@@ -47,7 +43,6 @@ export interface DiffLine {
 
 export interface FileDiff {
   relative_path: string;
-  snapshot_id: string;
   created_at: string;
   additions: number;
   deletions: number;
@@ -59,133 +54,89 @@ export interface ExportManifest {
   generated_at: string;
   included_files: Array<{
     relative_path: string;
-    sha256: string;
     bytes: number;
   }>;
   excluded_count: number;
   redacted_entries: number;
 }
 
-async function httpJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  });
-  return (await res.json()) as T;
+type DesktopInvoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+
+export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const invoke = (window as Window & { __TAURI__?: { core?: { invoke: DesktopInvoke } } }).__TAURI__?.core?.invoke;
+  return invoke ? invoke<T>(command, args) : Promise.reject(new Error('Open the installed Windows workbench.'));
 }
 
+export type DesktopEntry = Omit<FileTreeNode, 'type' | 'children'> & {
+  kind: FileTreeNode['type'];
+  children: DesktopEntry[];
+};
+
+export interface RuntimeReadiness {
+  weights_loaded: boolean;
+  vocab_ready: boolean;
+  rulebooks_present: boolean;
+  ram_budget_ok: boolean;
+  ready: boolean;
+  message: string;
+}
+
+export interface BatchReviewSummary {
+  revision: number;
+  paths: string[];
+  workspace: string;
+}
+
+export type BatchReviewStatus = 'applied' | 'cancelled' | 'conflict' | 'unavailable' | 'rolled_back' | 'recovery_required';
+
+type SettingsReply = { ok: boolean; message?: string; error?: string; snapshot: HostSnapshot };
+const workspace = <T>(op: string, fields: Record<string, unknown> = {}) =>
+  invokeDesktop<T>('workspace_action', { action: { op, ...fields } });
+
+let requestSequence = 0;
+
 export const hostBridge = {
-  getSnapshot: () => httpJson<HostSnapshot>('/api/status'),
-
+  getSnapshot: () => invokeDesktop<HostSnapshot>('get_snapshot'),
+  pickLocalFolder: () =>
+    invokeDesktop<{ name: string; tree: DesktopEntry[] } | null>('pick_local_folder'),
+  readLocalFile: (relativePath: string) => invokeDesktop<string>('read_local_file', { relativePath }),
+  getReadiness: () => invokeDesktop<RuntimeReadiness>('runtime_readiness'),
   lifecycle: (action: 'ON' | 'PAUSE' | 'RESUME' | 'SHUTDOWN') =>
-    httpJson<{ ok: boolean; message?: string; snapshot: HostSnapshot }>('/api/lifecycle', {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    }),
+    invokeDesktop<SettingsReply>('set_engine_power', { action }),
+  setMaxRam: (cap: number) =>
+    invokeDesktop<SettingsReply>('set_engine_ram_cap', { cap: Math.max(256, Math.min(32768, Math.round(cap))) }),
+  getBatchReview: () => invokeDesktop<BatchReviewSummary | null>('get_batch_review'),
+  resolveBatchReview: (revision: number, apply: boolean, dirtyPaths: string[]) =>
+    invokeDesktop<BatchReviewStatus>('resolve_batch_review', { revision, apply, dirtyPaths }),
 
-  setMaxRam: (max_ram_mb: number) =>
-    httpJson<{ ok: boolean; snapshot: HostSnapshot }>('/api/ram-cap', {
-      method: 'POST',
-      body: JSON.stringify({ max_ram_mb }),
-    }),
+  addRestrictedPath: (path: string) => workspace<SettingsReply>('add_restricted', { path }),
+  removeRestrictedPath: (path: string) => workspace<SettingsReply>('remove_restricted', { path }),
+  probePath: (path: string) => workspace<{ allowed: boolean }>('probe', { path }),
+  getFileTree: () => workspace<{ ok: boolean; tree: FileTreeNode[] }>('tree'),
+  readFile: (path: string) => workspace<{ ok: boolean; content?: string; editable?: boolean; error?: string }>('read', { path }),
+  saveFile: (path: string, content: string, expected: string) =>
+    workspace<SettingsReply & { diffs?: FileDiff[] }>('save', { path, content, expected }),
+  getDiffs: () => workspace<{ ok: boolean; diffs: FileDiff[]; dirty_count: number }>('diffs'),
+  rollbackFile: (path: string) => workspace<SettingsReply & { diffs?: FileDiff[] }>('rollback', { path }),
+  exportWorkspace: () => workspace<{ ok: boolean; manifest: ExportManifest }>('export'),
+  createWorkspace: (id: string, name: string, platform: string, lang: string) =>
+    workspace<SettingsReply>('create', { id, name, platform, lang }),
+  switchWorkspace: (id: string) => workspace<SettingsReply>('switch', { id }),
+  promoteWorkspaceCache: (id: string, lang: string, confirmed: boolean) =>
+    workspace<SettingsReply>('promote', { id, lang, confirmed }),
+  togglePlugin: (id: string, enabled: boolean) => workspace<SettingsReply>('toggle_plugin', { id, enabled }),
 
-  addRestrictedPath: (path: string) =>
-    httpJson<{ ok: boolean; error?: string; snapshot: HostSnapshot }>('/api/restricted/add', {
-      method: 'POST',
-      body: JSON.stringify({ path }),
-    }),
-
-  removeRestrictedPath: (path: string) =>
-    httpJson<{ ok: boolean; snapshot: HostSnapshot }>('/api/restricted/remove', {
-      method: 'POST',
-      body: JSON.stringify({ path }),
-    }),
-
-  probePath: (path: string) =>
-    httpJson<{ allowed: boolean; reason: string; canonical_path: string }>('/api/pathguard/probe', {
-      method: 'POST',
-      body: JSON.stringify({ path }),
-    }),
-
-  getFileTree: () => httpJson<{ ok: boolean; tree: FileTreeNode[] }>('/api/files/tree'),
-
-  readFile: (path: string) =>
-    httpJson<{ ok: boolean; path?: string; content?: string; editable?: boolean; error?: string }>(
-      '/api/files/read',
-      { method: 'POST', body: JSON.stringify({ path }) },
-    ),
-
-  saveFile: (path: string, content: string) =>
-    httpJson<{
-      ok: boolean;
-      message?: string;
-      error?: string;
-      snapshot?: HostSnapshot;
-      diffs?: FileDiff[];
-    }>('/api/files/save', { method: 'POST', body: JSON.stringify({ path, content }) }),
-
-  getDiffs: () => httpJson<{ ok: boolean; diffs: FileDiff[]; dirty_count: number }>('/api/review/diffs'),
-
-  rollbackFile: (relative_path: string) =>
-    httpJson<{
-      ok: boolean;
-      message?: string;
-      error?: string;
-      snapshot: HostSnapshot;
-      diffs?: FileDiff[];
-    }>('/api/review/rollback', { method: 'POST', body: JSON.stringify({ relative_path }) }),
-
-  exportWorkspace: () =>
-    httpJson<{ ok: boolean; manifest: ExportManifest }>('/api/review/export', { method: 'POST' }),
-
-  createWorkspace: (id: string, name: string, platform: string, default_lang: string) =>
-    httpJson<{ ok: boolean; error?: string; snapshot: HostSnapshot }>('/api/workspaces/create', {
-      method: 'POST',
-      body: JSON.stringify({ id, name, platform, default_lang }),
-    }),
-
-  switchWorkspace: (workspace_id: string) =>
-    httpJson<{ ok: boolean; error?: string; snapshot: HostSnapshot }>('/api/workspaces/switch', {
-      method: 'POST',
-      body: JSON.stringify({ workspace_id }),
-    }),
-
-  promoteWorkspaceCache: (workspace_id: string, lang: string, confirmed: boolean) =>
-    httpJson<{ ok: boolean; message?: string; error?: string; snapshot: HostSnapshot }>(
-      '/api/workspaces/promote',
-      { method: 'POST', body: JSON.stringify({ workspace_id, lang, confirmed }) },
-    ),
-
-  togglePlugin: (id: string, enabled: boolean) =>
-    httpJson<{ ok: boolean; error?: string; snapshot: HostSnapshot }>('/api/plugins/toggle', {
-      method: 'POST',
-      body: JSON.stringify({ id, enabled }),
-    }),
-
-  sendChatTurn: (prompt: string, active_file_path: string | null, signal?: AbortSignal) =>
-    httpJson<{ ok: boolean; reply: string }>('/api/chat', {
-      method: 'POST',
-      body: JSON.stringify({ prompt, active_file_path }),
-      signal,
-    }),
-
-  runTerminalCommand: (session_id: string, command: string, cwd?: string, signal?: AbortSignal) =>
-    httpJson<{
-      ok: boolean;
-      session_id: string;
-      exit_code: number | null;
-      stdout: string;
-      stderr: string;
-      notice: string;
-    }>('/api/terminal/run', {
-      method: 'POST',
-      body: JSON.stringify({ session_id, command, cwd }),
-      signal,
-    }),
-
-  stopTerminalCommand: (session_id: string) =>
-    httpJson<{ ok: boolean; notice: string }>('/api/terminal/stop', {
-      method: 'POST',
-      body: JSON.stringify({ session_id }),
-    }),
+  sendChatTurn: async (prompt: string, activeFilePath: string | null, signal?: AbortSignal) => {
+    if (signal?.aborted) throw new DOMException('Chat was cancelled.', 'AbortError');
+    const requestId = requestSequence = (requestSequence + 1) >>> 0;
+    const cancel = () => {
+      void invokeDesktop<void>('cancel_chat_message', { requestId }).catch(() => undefined);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await invokeDesktop<{ ok: boolean; reply: string }>('handle_chat_message', { requestId, prompt, activeFilePath });
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
 };

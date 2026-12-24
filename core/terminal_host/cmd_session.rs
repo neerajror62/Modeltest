@@ -95,7 +95,15 @@ pub fn run_cmd_session(
     }
 
     let cwd_check = guard.check_path(&request.cwd);
-    if !cwd_check.allowed || is_terminals_meta_path(&request.cwd) {
+    let in_private_storage = |path: &str| {
+        let key = normalize_key(path);
+        [crate::memory_ledger::MEMORY_DIR, crate::edit_plan::PLAN_DIR].into_iter().any(|dir| {
+            key == dir || key.ends_with(&format!("/{dir}")) ||
+                format!("/{key}/").contains(&format!("/{dir}/"))
+        })
+    };
+    if !cwd_check.allowed || is_terminals_meta_path(&request.cwd)
+        || in_private_storage(&request.cwd) || in_private_storage(&cwd_check.canonical_path) {
         return blocked_result(
             CmdStopReason::BlockedByGuard,
             "Command blocked: working directory is outside the allowed workspace.",
@@ -134,20 +142,8 @@ pub fn run_cmd_session(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_string(&mut buf);
-        }
-        buf
-    });
+    let stdout_handle = thread::spawn(move || capture_bounded(stdout_pipe));
+    let stderr_handle = thread::spawn(move || capture_bounded(stderr_pipe));
 
     let started = Instant::now();
     let mut stop_reason = CmdStopReason::Completed;
@@ -180,8 +176,23 @@ pub fn run_cmd_session(
         }
     }
 
-    let raw_out = stdout_handle.join().unwrap_or_default();
-    let raw_err = stderr_handle.join().unwrap_or_default();
+    // A child process can outlive its launcher and keep an inherited pipe open.
+    // Return within the same budget even when those readers have not reached EOF.
+    while (!stdout_handle.is_finished() || !stderr_handle.is_finished())
+        && !cancel_flag.load(Ordering::SeqCst) && started.elapsed() < timeout
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let complete = stdout_handle.is_finished() && stderr_handle.is_finished();
+    if !complete && stop_reason == CmdStopReason::Completed {
+        stop_reason = if cancel_flag.load(Ordering::SeqCst) {
+            CmdStopReason::Cancelled
+        } else {
+            CmdStopReason::TimedOut
+        };
+    }
+    let raw_out = if stdout_handle.is_finished() { stdout_handle.join().unwrap_or_default() } else { String::new() };
+    let raw_err = if stderr_handle.is_finished() { stderr_handle.join().unwrap_or_default() } else { String::new() };
 
     let clean_out = filter_terminal_output(
         &raw_out,
@@ -218,4 +229,16 @@ pub fn run_cmd_session(
         stop_reason,
         user_notice: notice.to_string(),
     }
+}
+
+fn capture_bounded(pipe: Option<impl Read>) -> String {
+    let Some(mut pipe) = pipe else { return String::new() };
+    let mut head = Vec::new();
+    let mut buf = [0; 8192];
+    while let Ok(count) = pipe.read(&mut buf) {
+        if count == 0 { break; }
+        let room = (DEFAULT_MAX_OUTPUT_BYTES * 2).saturating_sub(head.len());
+        head.extend_from_slice(&buf[..count.min(room)]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
 }

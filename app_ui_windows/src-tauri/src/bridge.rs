@@ -1,190 +1,753 @@
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use winengine_core::cmd_session::{run_cmd_session, CmdSessionRequest, CmdSessionResult};
-use winengine_core::capability_sandbox::check_plugin_capabilities;
-use winengine_core::diff_builder::{build_diff, FileDiff};
-use winengine_core::execution_loop::ExecutionLoop;
-use winengine_core::export_packager::{build_sanitized_export, ExportPackageManifest};
-use winengine_core::path_guard::PathGuard;
-use winengine_core::ram_degradation::{evaluate_ram_ladder, RamStatus};
-use winengine_core::artifact_verifier::ArtifactManifest;
-use winengine_core::chat_bridge::{handle_chat_turn, ChatTurnRequest, ChatTurnResponse};
-use winengine_core::model_scaffolder::{scaffold_local_model, ScaffoldResult};
-use winengine_core::model_spec::LocalModelSpec;
-use winengine_core::rollback_manager::{rollback_to_snapshot, RollbackResult};
-use winengine_core::safe_import::{run_safe_import, SafeImportResult};
-use winengine_core::switch_guard::{validate_workspace_switch, SwitchGuardCheck};
+use crate::workspace_ipc::{active, WorkspaceAction, WorkspaceIo};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
+use tauri::Manager;
+use winengine_core::{
+    batch_applier::{BatchStatus, PendingBatch},
+    batch_planner_hook::PlanBudget,
+    compiler_driver::{BatchCheckStatus, BatchDiagnostic, CompilerDriver},
+    engine_runner::{
+        finish_approved_code_edit, run_chat_generation, run_scoped_batch_generation,
+        BatchDraftScope, RunnerControlSignal,
+    },
+    path_guard::PathGuard,
+    runtime_self_check::{readiness_check, EmbeddedRuntime, Readiness},
+    sampling_engine::SamplingConfig,
+    smoke_runner::{run_offline_smoke, BridgeSources},
+    weight_loader::MountError,
+};
+
+const CONFIG: &str = include_str!("../tauri.conf.json");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Power {
+    Off,
+    Running,
+    Paused,
+}
+impl Power {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Running => "RUNNING",
+            Self::Paused => "PAUSED",
+        }
+    }
+}
+
+struct Engine {
+    power: Power,
+    epoch: u64,
+    cap_mb: u32,
+    model: Option<Arc<EmbeddedRuntime>>,
+    error: Option<MountError>,
+    turn: Option<u32>,
+    cancelled: std::collections::VecDeque<u32>,
+    batch_stop: Option<Arc<AtomicBool>>,
+}
+impl Engine {
+    fn stop(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.power = Power::Off;
+        self.model = None;
+        self.error = None;
+        if let Some(stop) = &self.batch_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 pub struct HostState {
-    pub workspace_root: PathBuf,
-    pub guard: Mutex<PathGuard>,
-    pub exec_loop: Mutex<ExecutionLoop>,
-    pub max_ram_mb: Mutex<u32>,
-    pub engine_state: Mutex<String>,
-    pub cmd_cancel: Mutex<Arc<AtomicBool>>,
+    workspace_root: PathBuf,
+    local_folder: Mutex<Option<PathBuf>>,
+    engine: Mutex<Engine>,
+    workspace: Mutex<WorkspaceIo>,
+    exclusive: AtomicBool,
+    pending_batch: Mutex<Option<(u32, PendingBatch)>>,
+    batch_revision: AtomicU32,
+    diagnostics: Mutex<Vec<BatchDiagnostic>>,
+    gate_passed: bool,
+}
+
+struct Exclusive<'a>(&'a AtomicBool);
+impl Drop for Exclusive<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl HostState {
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            workspace_root: root.clone(),
-            guard: Mutex::new(PathGuard::new(root, None)),
-            exec_loop: Mutex::new(ExecutionLoop::new()),
-            max_ram_mb: Mutex::new(1024),
-            engine_state: Mutex::new("OFF".to_string()),
-            cmd_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+    pub fn new(root: PathBuf, resources: &Path) -> Result<Self, String> {
+        crate::workspace_ipc::boot(&root, resources)?;
+        let root = root
+            .canonicalize()
+            .map_err(|_| "Application storage is unavailable.")?;
+        let gate_passed = run_offline_smoke(&BridgeSources {
+            tauri_config: CONFIG,
+            typescript_bridge: include_str!("../../host/bridge.ts"),
+            command_registry: include_str!("main.rs"),
+            package_json: include_str!("../../../package.json"),
+        })
+        .passed();
+        Ok(Self {
+            workspace_root: root,
+            local_folder: Mutex::new(None),
+            engine: Mutex::new(Engine {
+                power: Power::Off,
+                epoch: 0,
+                cap_mb: 1024,
+                model: None,
+                error: None,
+                turn: None,
+                cancelled: Default::default(),
+                batch_stop: None,
+            }),
+            workspace: Mutex::new(WorkspaceIo::default()),
+            exclusive: AtomicBool::new(false),
+            pending_batch: Mutex::new(None),
+            batch_revision: AtomicU32::new(0),
+            diagnostics: Mutex::new(Vec::new()),
+            gate_passed,
+        })
+    }
+    fn guard(&self) -> PathGuard {
+        PathGuard::new(self.workspace_root.clone(), None)
+    }
+    fn acquire(&self) -> Result<Exclusive<'_>, String> {
+        if self.exclusive.swap(true, Ordering::SeqCst) {
+            return Err("Wait for the current operation to finish.".into());
         }
+        Ok(Exclusive(&self.exclusive))
+    }
+    fn snapshot(&self) -> Result<Value, String> {
+        let (power, cap, used) = {
+            let e = self.engine.lock().unwrap();
+            (
+                e.power,
+                e.cap_mb,
+                e.model.as_ref().map_or(0, |m| m.used_mb()),
+            )
+        };
+        self.workspace.lock().unwrap().snapshot(
+            &self.workspace_root,
+            &self.guard(),
+            power.label(),
+            cap,
+            used,
+        )
+    }
+    fn publish(&self, batch: PendingBatch, epoch: u64, request: u32) -> bool {
+        let engine = self.engine.lock().unwrap();
+        if engine.power != Power::Running || engine.epoch != epoch || engine.turn != Some(request) {
+            return false;
+        }
+        let mut pending = self.pending_batch.lock().unwrap();
+        if pending.is_some() {
+            return false;
+        }
+        let revision = self
+            .batch_revision
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        *pending = Some((revision, batch));
+        self.diagnostics.lock().unwrap().clear();
+        true
+    }
+    pub fn shutdown(&self) {
+        self.engine.lock().unwrap().stop();
+        self.pending_batch.lock().unwrap().take();
+        self.diagnostics.lock().unwrap().clear();
     }
 }
 
 #[tauri::command]
-pub fn get_ram_status(state: tauri::State<HostState>, used_mb: u32) -> RamStatus {
-    let cap = *state.max_ram_mb.lock().unwrap();
-    evaluate_ram_ladder(used_mb, cap, 4096)
+pub fn get_snapshot(state: tauri::State<HostState>) -> Result<Value, String> {
+    state.snapshot()
 }
 
 #[tauri::command]
-pub fn add_restricted_path(state: tauri::State<HostState>, entry: String) -> Result<Vec<String>, String> {
-    let mut guard = state.guard.lock().unwrap();
-    guard.add_restricted(&entry)?;
-    Ok(guard.restricted_paths().to_vec())
+pub fn runtime_readiness(state: tauri::State<HostState>) -> Readiness {
+    let guard = state.guard();
+    let lang = active(&state.workspace_root, &guard)
+        .map(|(_, lang)| lang)
+        .unwrap_or_default();
+    let e = state.engine.lock().unwrap();
+    let mut readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
+    if !state.gate_passed {
+        readiness.ready = false;
+        readiness.message = "The embedded runtime did not pass its offline checks.";
+    }
+    readiness
 }
 
 #[tauri::command]
-pub fn check_workspace_switch(
-    has_active_lease: bool,
-    has_dirty_files: bool,
-    mid_write: bool,
-) -> SwitchGuardCheck {
-    validate_workspace_switch(has_active_lease, has_dirty_files, mid_write)
+pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let mut message = None;
+        let ok = match action.as_str() {
+            "OFF" | "SHUTDOWN" => {
+                state.shutdown();
+                true
+            }
+            "PAUSE" => {
+                let mut e = state.engine.lock().unwrap();
+                if e.power != Power::Running {
+                    false
+                } else {
+                    e.epoch = e.epoch.wrapping_add(1);
+                    e.power = Power::Paused;
+                    if let Some(stop) = &e.batch_stop {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    true
+                }
+            }
+            "RESUME" => {
+                let mut e = state.engine.lock().unwrap();
+                if e.power != Power::Paused || e.model.is_none() {
+                    false
+                } else {
+                    e.power = Power::Running;
+                    true
+                }
+            }
+            "ON" => {
+                let _busy = state.acquire()?;
+                let guard = state.guard();
+                let (_, lang) = active(&state.workspace_root, &guard)?;
+                let (epoch, cap_mb) = {
+                    let e = state.engine.lock().unwrap();
+                    if e.power != Power::Off {
+                        return Err("The engine is already on.".into());
+                    }
+                    (e.epoch, e.cap_mb)
+                };
+                if !state.gate_passed {
+                    message = Some("The embedded runtime did not pass its offline checks.");
+                    false
+                } else if !winengine_core::lang_rulebook::LanguageRulebook::load(&guard, &lang)
+                    .is_ok_and(|book| !book.sections.is_empty())
+                {
+                    message = Some("No local rulebook is available for this workspace language.");
+                    false
+                } else {
+                    let loaded = EmbeddedRuntime::mount(&guard, &state.workspace_root, cap_mb);
+                    let mut e = state.engine.lock().unwrap();
+                    if epoch != e.epoch || cap_mb != e.cap_mb {
+                        false
+                    } else {
+                        match loaded {
+                            Ok(model) => {
+                                e.model = Some(Arc::new(model));
+                                e.error = None;
+                                e.power = Power::Running;
+                                true
+                            }
+                            Err(error) => {
+                                e.error = Some(error);
+                                message = Some(error.notice());
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+            _ => false,
+        };
+        Ok(json!({"ok":ok,"message":message,"snapshot":state.snapshot()?}))
+    })
+    .await
+    .map_err(|_| "Could not change engine power.".to_owned())?
 }
 
 #[tauri::command]
-pub fn verify_plugin_caps(capabilities: Vec<String>) -> Result<(), String> {
-    check_plugin_capabilities(&capabilities)
-}
-
-#[tauri::command]
-pub fn build_diff_preview(
-    relative_path: String,
-    snapshot_id: Option<String>,
-    before: String,
-    after: String,
-) -> FileDiff {
-    build_diff(&relative_path, snapshot_id, &before, &after)
-}
-
-#[tauri::command]
-pub fn restore_backup_snapshot(
-    state: tauri::State<HostState>,
-    snapshot_path: String,
-    target_path: String,
-) -> Result<RollbackResult, String> {
-    let guard = state.guard.lock().unwrap();
-    let backup_root = state.workspace_root.join("local_paths/backups");
-    rollback_to_snapshot(
-        &guard,
-        &backup_root,
-        Path::new(&snapshot_path),
-        Path::new(&target_path),
-    )
-}
-
-#[tauri::command]
-pub fn export_sanitized_workspace(
-    state: tauri::State<HostState>,
-    workspace_id: String,
-    files: Vec<(String, String)>,
-) -> ExportPackageManifest {
-    let guard = state.guard.lock().unwrap();
-    let borrowed: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(p, c)| (p.as_str(), c.as_str()))
-        .collect();
-    build_sanitized_export(&workspace_id, &guard, &state.workspace_root, &borrowed)
-}
-
-#[tauri::command]
-pub fn safe_import_artifact(
-    state: tauri::State<HostState>,
-    manifest: ArtifactManifest,
-    artifact_id: String,
-    incoming_path: String,
-    target_path: String,
-) -> SafeImportResult {
-    let guard = state.guard.lock().unwrap();
-    let staging_dir = state.workspace_root.join("local_paths/rom_cache/staging");
-    let backup_dir = state.workspace_root.join("local_paths/backups");
-    let quarantine_root = state.workspace_root.join("local_paths/quarantine");
-    run_safe_import(
-        &guard,
-        &state.workspace_root,
-        &manifest,
-        &artifact_id,
-        Path::new(&incoming_path),
-        Path::new(&target_path),
-        &staging_dir,
-        &backup_dir,
-        &quarantine_root,
-    )
-}
-
-#[tauri::command]
-pub fn scaffold_model(
-    state: tauri::State<HostState>,
-    spec: LocalModelSpec,
-) -> Result<ScaffoldResult, String> {
-    let guard = state.guard.lock().unwrap();
-    let models_root = state.workspace_root.join("local_paths/models");
-    scaffold_local_model(&guard, &models_root, &spec)
-}
-
-#[tauri::command]
-pub fn handle_chat_message(
-    state: tauri::State<HostState>,
-    request: ChatTurnRequest,
-) -> ChatTurnResponse {
-    let guard = state.guard.lock().unwrap();
-    handle_chat_turn(&guard, &state.workspace_root, &request)
-}
-
-#[tauri::command]
-pub fn set_engine_power(state: tauri::State<HostState>, action: String) -> Result<String, String> {
-    let mut cur = state.engine_state.lock().unwrap();
-    let next = match action.trim().to_uppercase().as_str() {
-        "ON" => "RUNNING",
-        "PAUSE" if *cur == "RUNNING" => "PAUSED",
-        "RESUME" if *cur == "PAUSED" => "RUNNING",
-        "OFF" | "SHUTDOWN" => {
-            state.cmd_cancel.lock().unwrap().store(true, Ordering::SeqCst);
-            "OFF"
+pub fn set_engine_ram_cap(state: tauri::State<HostState>, cap: u32) -> Result<Value, String> {
+    let cap = cap.clamp(256, 32_768);
+    let stopped = {
+        let mut e = state.engine.lock().unwrap();
+        if cap < e.cap_mb {
+            if let Some(stop) = &e.batch_stop {
+                stop.store(true, Ordering::SeqCst);
+            }
         }
-        _ => return Err("Power action is not valid in the current state.".to_string()),
+        e.cap_mb = cap;
+        if e.model
+            .as_ref()
+            .is_some_and(|m| m.required_bytes > u64::from(cap) * 1024 * 1024)
+        {
+            e.stop();
+            e.error = Some(MountError::RamLimit);
+            true
+        } else {
+            false
+        }
     };
-    *cur = next.to_string();
-    Ok(cur.clone())
-}
-
-#[tauri::command]
-pub fn run_background_cmd(
-    state: tauri::State<HostState>,
-    request: CmdSessionRequest,
-) -> CmdSessionResult {
-    let flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut active = state.cmd_cancel.lock().unwrap();
-        active.store(true, Ordering::SeqCst);
-        *active = Arc::clone(&flag);
+    if stopped {
+        state.pending_batch.lock().unwrap().take();
+        state.diagnostics.lock().unwrap().clear();
     }
-    let guard = state.guard.lock().unwrap().clone();
-    run_cmd_session(&guard, &state.workspace_root, &request, flag)
+    Ok(json!({"ok":true, "snapshot":state.snapshot()?}))
 }
 
 #[tauri::command]
-pub fn stop_background_cmd(state: tauri::State<HostState>) -> bool {
-    state.cmd_cancel.lock().unwrap().store(true, Ordering::SeqCst);
-    true
+pub fn workspace_action(
+    state: tauri::State<HostState>,
+    action: WorkspaceAction,
+) -> Result<Value, String> {
+    let readonly = matches!(
+        action,
+        WorkspaceAction::Tree
+            | WorkspaceAction::Diffs
+            | WorkspaceAction::Read { .. }
+            | WorkspaceAction::Probe { .. }
+    );
+    let switching = matches!(action, WorkspaceAction::Switch { .. });
+    let _exclusive = if readonly {
+        None
+    } else {
+        Some(state.acquire()?)
+    };
+    if switching && state.pending_batch.lock().unwrap().is_some() {
+        return Err("Review or cancel the pending batch before switching workspaces.".into());
+    }
+    let mut result = state.workspace.lock().unwrap().action(
+        &state.workspace_root,
+        state.guard(),
+        action,
+        false,
+    )?;
+    if switching {
+        state.diagnostics.lock().unwrap().clear();
+    }
+    if !readonly {
+        result["snapshot"] = state.snapshot()?;
+    }
+    Ok(result)
 }
 
+#[derive(Serialize)]
+pub struct ChatReply {
+    ok: bool,
+    reply: String,
+}
+fn chat(ok: bool, reply: impl Into<String>) -> ChatReply {
+    ChatReply {
+        ok,
+        reply: reply.into(),
+    }
+}
 
+#[tauri::command]
+pub async fn handle_chat_message(
+    app: tauri::AppHandle,
+    request_id: u32,
+    prompt: String,
+    active_file_path: Option<String>,
+) -> Result<ChatReply, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let prompt = prompt.trim();
+        if prompt.is_empty() || prompt.len() > 16 * 1024 { return Ok(chat(false, "Enter a message up to 16 KB.")); }
+        let _busy = state.acquire()?;
+        let guard = state.guard();
+        let root = &state.workspace_root;
+        let (workspace, lang) = active(root, &guard)?;
+        let (model, epoch, budget) = {
+            let mut e = state.engine.lock().unwrap();
+            let readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
+            if e.power != Power::Running || !readiness.ready {
+                return Ok(chat(false, if e.power == Power::Paused { "Resume the engine to send a message." } else { readiness.message }));
+            }
+            let model = Arc::clone(e.model.as_ref().ok_or("Turn on the engine first.")?);
+            if let Some(index) = e.cancelled.iter().position(|&id| id == request_id) {
+                e.cancelled.remove(index);
+                return Ok(chat(false, "Chat was cancelled."));
+            }
+            e.turn = Some(request_id);
+            let budget = PlanBudget { max_ram_mb: e.cap_mb, used_ram_mb: model.used_mb(),
+                max_files: winengine_core::edit_plan::DEFAULT_MAX_FILES };
+            (model, e.epoch, budget)
+        };
+        struct Turn<'a>(&'a Mutex<Engine>, u32);
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                let mut e = self.0.lock().unwrap();
+                if e.turn == Some(self.1) { e.turn = None; }
+            }
+        }
+        let _turn = Turn(&state.engine, request_id);
+        let poll = || {
+            let e = state.engine.lock().unwrap();
+            if e.turn != Some(request_id) { return RunnerControlSignal::Cancel; }
+            match e.power {
+                Power::Off => RunnerControlSignal::Shutdown,
+                Power::Paused => RunnerControlSignal::Pause,
+                Power::Running if e.epoch == epoch && e.cap_mb >= budget.max_ram_mb => RunnerControlSignal::Continue,
+                _ => RunnerControlSignal::Cancel,
+            }
+        };
+        let prefix = format!("local_paths/workspaces/{workspace}/");
+        let file = active_file_path.as_deref().and_then(|path| path.strip_prefix(&prefix));
+        if let Some(path) = file {
+            let managed = winengine_core::edit_plan::managed_workspace(&guard, root, &workspace)
+                .map_err(|_| "The workspace is restricted.")?;
+            winengine_core::edit_plan::checked_target(&guard, root, &managed, path)
+                .map_err(|_| "The selected file is restricted or unavailable.")?;
+        }
+        let sampling = SamplingConfig { stop_tokens: model.vocab.stop_ids.clone(), max_new_tokens: 192, ..Default::default() };
+        let weights_path = model.weights.path().to_string_lossy();
+        if let Some(rest) = prompt.strip_prefix("/batch ") {
+            if state.pending_batch.lock().unwrap().is_some() {
+                return Ok(chat(false, "Apply or cancel the pending batch first."));
+            }
+            let Some((names, task)) = rest.split_once('\n') else {
+                return Ok(chat(false, "Put the workspace file names on the first line and the edit request on the next."));
+            };
+            let task = task.trim();
+            let names: Vec<_> = names.split_whitespace().take(budget.max_files + 1)
+                .map(|name| (name.to_owned(), vec![])).collect();
+            if task.is_empty() { return Ok(chat(false, "Describe the requested edits on the next line.")); }
+            let plan = BatchDraftScope::capture(&guard, root, &workspace, names, budget, &poll)
+                .and_then(|scope| run_scoped_batch_generation(&guard, root, &scope, &lang, model.weights.layout(),
+                    &model.vocab.tokenizer, &model.weights.block(), model.weights.projection(), task,
+                    model.context_tokens, budget, &sampling, &weights_path, &poll));
+            let published = plan.ok().is_some_and(|batch| state.publish(batch, epoch, request_id));
+            return Ok(if published { chat(true, "Review the affected files before applying the batch.") }
+                else { chat(false, "Could not prepare a valid batch for these files.") });
+        }
+        let diagnostics = std::mem::take(&mut *state.diagnostics.lock().unwrap());
+        let failed = diagnostics.iter().filter(|d| d.status != BatchCheckStatus::Passed).count();
+        let mut request = prompt.to_owned();
+        if let Some(path) = file { request.push_str(&format!("\nActive project file: {path}")); }
+        if !diagnostics.is_empty() {
+            request.push_str(&format!("\nPrevious batch checks: {} passed; {} not passed.",
+                diagnostics.len() - failed, failed));
+        }
+        let result = run_chat_generation(&guard, root, &workspace, &lang, model.weights.layout(),
+            &model.vocab.tokenizer, &model.weights.block(), model.weights.projection(), &request,
+            model.context_tokens, model.inference_ram_mb(budget.max_ram_mb), &sampling, &weights_path, poll, None);
+        Ok(match result {
+            Ok(result) if result.ok && !result.text.trim().is_empty() => chat(true, result.text),
+            Ok(result) => chat(false, result.user_notice),
+            Err(_) => chat(false, "Could not complete the local chat turn."),
+        })
+    }).await.map_err(|_| "Could not complete the local chat turn.".to_owned())?
+}
+
+#[tauri::command]
+pub fn cancel_chat_message(state: tauri::State<HostState>, request_id: u32) {
+    let mut e = state.engine.lock().unwrap();
+    if e.turn == Some(request_id) {
+        e.turn = None;
+    } else {
+        // Cancel may reach IPC before a queued request starts its blocking work.
+        if e.cancelled.len() >= 64 {
+            e.cancelled.pop_front();
+        }
+        e.cancelled.push_back(request_id);
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct LocalFileEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    children: Vec<LocalFileEntry>,
+}
+
+#[derive(serde::Serialize)]
+pub struct LocalFolderSelection {
+    name: String,
+    tree: Vec<LocalFileEntry>,
+}
+
+fn local_folder_guard(state: &HostState, root: &Path) -> PathGuard {
+    PathGuard::new(
+        root.to_path_buf(),
+        Some(
+            state
+                .workspace_root
+                .join("local_paths/restricted_paths.json"),
+        ),
+    )
+}
+
+fn checked_local_path(guard: &PathGuard, root: &Path, path: &Path) -> Option<PathBuf> {
+    let candidate = std::fs::canonicalize(path).ok()?;
+    let local = candidate.strip_prefix(root).ok()?;
+    let name = local.to_str()?.replace('\\', "/").to_ascii_lowercase();
+    if name
+        .split('/')
+        .any(|part| part == ".git" || part == ".env" || part.starts_with(".env."))
+        || [
+            "chat_memory",
+            "batch_plans",
+            "models",
+            "backups",
+            "rom_cache",
+            "journal",
+            "logs",
+            "quarantine",
+            "terminals",
+            "mounts",
+            "plugins",
+        ]
+        .iter()
+        .any(|area| {
+            let private = format!("/local_paths/{area}/");
+            format!("/{name}/").contains(&private)
+                || format!(
+                    "{}/",
+                    winengine_core::path_guard::normalize_key(&candidate.to_string_lossy())
+                )
+                .contains(&private)
+        })
+    {
+        return None;
+    }
+    if candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            [
+                "restricted_paths.json",
+                "restricted_paths.override.json",
+                "workspaces_registry.json",
+                "plugins_registry.json",
+            ]
+            .iter()
+            .any(|p| name.eq_ignore_ascii_case(p))
+        })
+    {
+        return None;
+    }
+    guard
+        .check_path(candidate.to_str()?)
+        .allowed
+        .then_some(candidate)
+}
+
+#[cfg(windows)]
+fn list_local_folder(
+    guard: &PathGuard,
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+) -> Vec<LocalFileEntry> {
+    if depth >= 64 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut tree = Vec::new();
+    for entry in entries.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(canonical) = checked_local_path(guard, root, &path) else {
+            continue;
+        };
+        if canonical != path || (!kind.is_file() && !kind.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        tree.push(LocalFileEntry {
+            name,
+            path: relative.replace('\\', "/"),
+            kind: if kind.is_dir() { "dir" } else { "file" },
+            children: if kind.is_dir() {
+                list_local_folder(guard, root, &path, depth + 1, remaining)
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    tree.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    tree
+}
+
+#[tauri::command]
+pub async fn pick_local_folder(
+    state: tauri::State<'_, HostState>,
+) -> Result<Option<LocalFolderSelection>, String> {
+    #[cfg(windows)]
+    {
+        let Some(folder) = rfd::AsyncFileDialog::new()
+            .set_title("Open Project Folder")
+            .pick_folder()
+            .await
+        else {
+            return Ok(None);
+        };
+        let root = folder
+            .path()
+            .canonicalize()
+            .map_err(|_| "Could not open this folder.")?;
+        let guard = local_folder_guard(&state, &root);
+        checked_local_path(&guard, &root, &root).ok_or("This folder is restricted.")?;
+        let mut remaining = 5_000;
+        let tree = list_local_folder(&guard, &root, &root, 0, &mut remaining);
+        if remaining == 0 {
+            return Err("Choose a smaller project folder.".into());
+        }
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Local folder")
+            .to_owned();
+        *state
+            .local_folder
+            .lock()
+            .map_err(|_| "Could not open this folder.")? = Some(root);
+        Ok(Some(LocalFolderSelection { name, tree }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("The desktop folder picker is available on Windows.".into())
+    }
+}
+
+#[tauri::command]
+pub fn read_local_file(
+    state: tauri::State<HostState>,
+    relative_path: String,
+) -> Result<String, String> {
+    use std::io::Read;
+    let relative = Path::new(&relative_path);
+    if !winengine_core::edit_plan::is_project_relative(&relative_path) {
+        return Err("Could not open this file.".into());
+    }
+    let folder = state
+        .local_folder
+        .lock()
+        .map_err(|_| "Could not open this file.")?;
+    let root = folder.as_deref().ok_or("Open a project folder first.")?;
+    let guard = local_folder_guard(&state, root);
+    let requested = root.join(relative);
+    let checked = checked_local_path(&guard, root, &requested).ok_or("This file is restricted.")?;
+    if checked != requested || !checked.is_file() {
+        return Err("Could not open this file.".into());
+    }
+    let mut text = String::new();
+    std::fs::File::open(checked)
+        .and_then(|file| file.take(250_001).read_to_string(&mut text))
+        .map_err(|_| "Could not read this file.")?;
+    if text.len() > 250_000 || text.contains('\0') {
+        return Err("This file cannot be opened in the editor.".into());
+    }
+    Ok(text)
+}
+
+#[derive(Serialize)]
+pub struct BatchReviewSummary {
+    revision: u32,
+    paths: Vec<String>,
+    workspace: String,
+}
+
+#[tauri::command]
+pub fn get_batch_review(state: tauri::State<HostState>) -> Option<BatchReviewSummary> {
+    let (workspace, _) = active(&state.workspace_root, &state.guard()).ok()?;
+    let pending = state.pending_batch.lock().ok()?;
+    let (revision, batch) = pending.as_ref()?;
+    (workspace == batch.workspace()).then(|| BatchReviewSummary {
+        revision: *revision,
+        paths: batch.paths().map(str::to_owned).collect(),
+        workspace,
+    })
+}
+
+#[tauri::command]
+pub async fn resolve_batch_review(
+    app: tauri::AppHandle,
+    revision: u32,
+    apply: bool,
+    dirty_paths: Vec<String>,
+) -> Result<BatchStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        if dirty_paths.len() > 1024 || dirty_paths.iter().any(|p| p.len() > 240) {
+            return Err("Too many open editor changes.".into());
+        }
+        let _busy = state.acquire()?;
+        let root = &state.workspace_root;
+        let guard = state.guard();
+        let (workspace, _) = active(root, &guard)?;
+        let (epoch, budget) = {
+            let e = state.engine.lock().unwrap();
+            (
+                e.epoch,
+                PlanBudget {
+                    max_ram_mb: e.cap_mb,
+                    used_ram_mb: e.model.as_ref().map_or(0, |m| m.used_mb()),
+                    max_files: winengine_core::edit_plan::DEFAULT_MAX_FILES,
+                },
+            )
+        };
+        let batch = {
+            let mut pending = state.pending_batch.lock().unwrap();
+            if !pending
+                .as_ref()
+                .is_some_and(|(id, batch)| *id == revision && batch.workspace() == workspace)
+            {
+                return Err("This batch is no longer available.".into());
+            }
+            pending.take().unwrap().1
+        };
+        if !apply {
+            return Ok(batch.cancel(&guard, root, budget));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        state.engine.lock().unwrap().batch_stop = Some(Arc::clone(&stop));
+        let (status, diagnostics) = finish_approved_code_edit(
+            &guard,
+            root,
+            &batch,
+            &dirty_paths,
+            budget,
+            &mut CompilerDriver::default(),
+            stop,
+            || {
+                let e = state.engine.lock().unwrap();
+                if e.power == Power::Running && e.epoch == epoch && e.cap_mb >= budget.max_ram_mb {
+                    RunnerControlSignal::Continue
+                } else {
+                    RunnerControlSignal::Cancel
+                }
+            },
+        );
+        let mut e = state.engine.lock().unwrap();
+        e.batch_stop = None;
+        if e.epoch == epoch {
+            *state.diagnostics.lock().unwrap() = diagnostics;
+            if matches!(status, BatchStatus::Conflict | BatchStatus::Unavailable) {
+                *state.pending_batch.lock().unwrap() = Some((revision, batch));
+            }
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|_| "Could not finish reviewing the batch.".to_owned())?
+}

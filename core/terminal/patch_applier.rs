@@ -62,3 +62,13 @@ pub fn apply_patch_range(
         fresh_recompile_required: true,
     })
 }
+
+/// Replaces a reviewed whole file after the batch has staged all backups.
+pub(crate) fn apply_reviewed_file(
+    guard: &PathGuard,
+    path: &std::path::Path,
+    reviewed: &[u8],
+    replacement: &[u8],
+) -> std::io::Result<()> {
+    crate::backup_gate::replace_existing(guard, path, reviewed, replacement)
+}

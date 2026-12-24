@@ -12,8 +12,6 @@ interface CodeViewerPanelProps {
   onSaveActive: () => void;
   onDiscardActive: (tabId: string) => void;
   onRollbackDiff: (relativePath: string) => void;
-  onOpenSampleWorkspaceFile: () => void;
-  onOpenControls: () => void;
 }
 
 export function CodeViewerPanel({
@@ -26,8 +24,6 @@ export function CodeViewerPanel({
   onSaveActive,
   onDiscardActive,
   onRollbackDiff,
-  onOpenSampleWorkspaceFile,
-  onOpenControls,
 }: CodeViewerPanelProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
 
@@ -36,7 +32,7 @@ export function CodeViewerPanel({
       ? (activeTab.editable ? (activeTab.draft ?? '') : (activeTab.content ?? ''))
       : '';
   const lineCount = Math.max(1, lineText.replace(/\r\n/g, '\n').split('\n').length);
-  const isDirty = activeTab?.kind === 'file' && activeTab.draft !== activeTab.content;
+  const isDirty = activeTab?.kind === 'file' && activeTab.editable && activeTab.draft !== activeTab.content;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#18181b]">
@@ -50,7 +46,7 @@ export function CodeViewerPanel({
         ) : (
           tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
-            const dirty = tab.kind === 'file' && tab.draft !== tab.content;
+            const dirty = tab.kind === 'file' && tab.editable && tab.draft !== tab.content;
             return (
               <div
                 key={tab.id}
@@ -99,24 +95,8 @@ export function CodeViewerPanel({
                 Select a file to view
               </h1>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                Pick a file from the Explorer on the left. Workspace files can be edited, saved with automatic snapshots, or discarded cleanly.
+                Choose a file from the Explorer to get started.
               </p>
-              <div className="pt-2 flex items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={onOpenSampleWorkspaceFile}
-                  className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap"
-                >
-                  Open Workspace File
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenControls}
-                  className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 whitespace-nowrap"
-                >
-                  Open Controls
-                </button>
-              </div>
             </div>
           </div>
         )}

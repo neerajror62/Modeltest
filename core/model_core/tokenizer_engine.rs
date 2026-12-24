@@ -113,6 +113,14 @@ impl TokenizerEngine {
         Ok(out)
     }
 
+    /// Borrow a decoded token piece for the allocation-free chunk path.
+    pub(crate) fn decoded_piece(&self, id: u32) -> Option<&str> {
+        if id == self.special.eos_id || id == self.special.pad_id || id == self.special.bos_id {
+            return Some("");
+        }
+        self.id_to_token.get(id as usize).map(String::as_str)
+    }
+
     /// Decodes token IDs back to text, skipping `pad` and stopping at `eos`.
     pub fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
         let mut parts = Vec::new();

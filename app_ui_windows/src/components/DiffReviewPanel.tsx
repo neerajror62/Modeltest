@@ -199,3 +199,33 @@ export function DiffReviewPanel({
     </div>
   );
 }
+
+/** Compact batch review for the existing Chat column. */
+export function BatchReview({
+  paths, busy, canApply, onApply, onCancel,
+}: {
+  paths: string[];
+  busy: boolean;
+  canApply: boolean;
+  onApply: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <section aria-label="Batch edit review" className="shrink-0 border-b border-zinc-800 p-3 text-xs">
+      <h2 className="font-semibold text-zinc-100">Review batch edit</h2>
+      <ul aria-label="Affected files" className="mt-2 max-h-28 overflow-y-auto text-zinc-300">
+        {paths.map((path) => <li key={path} className="truncate">{path.split('/').at(-1)}</li>)}
+      </ul>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" disabled={busy || !canApply} onClick={onApply}
+          className="rounded bg-blue-600 px-2.5 py-1.5 text-white hover:bg-blue-500 disabled:opacity-50">
+          Apply Batch
+        </button>
+        <button type="button" disabled={busy} onClick={onCancel}
+          className="rounded border border-zinc-700 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50">
+          Cancel
+        </button>
+      </div>
+    </section>
+  );
+}

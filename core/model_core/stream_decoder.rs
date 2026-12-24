@@ -119,6 +119,32 @@ impl StreamDecoder {
         Ok(StreamEvent::Chunk(emit))
     }
 
+    /// Writes an already verified chunk without allocating or exposing partial output.
+    /// The runner applies token stops and reserves the complete byte budget up front.
+    pub(crate) fn append_verified(
+        &mut self, tokenizer: &TokenizerEngine, ids: &[u32], output: &mut String,
+    ) -> Result<(), TokenizerError> {
+        let mut bytes = output.len();
+        let mut space = !output.is_empty();
+        for &id in ids {
+            let piece = tokenizer.decoded_piece(id).ok_or(TokenizerError::TokenOutOfRange)?;
+            if !piece.is_empty() {
+                bytes = bytes.checked_add(piece.len() + usize::from(space)).ok_or(TokenizerError::BudgetExceeded)?;
+                space = true;
+            }
+        }
+        if bytes > output.capacity() { return Err(TokenizerError::BudgetExceeded); }
+        for &id in ids {
+            let piece = tokenizer.decoded_piece(id).ok_or(TokenizerError::TokenOutOfRange)?;
+            if !piece.is_empty() {
+                if !output.is_empty() { output.push(' '); }
+                output.push_str(piece);
+                self.emitted_tokens += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Flushes remaining buffered UTF-8 text when generation concludes normally.
     pub fn finish(&mut self) -> String {
         let valid_tail = self.drain_valid_utf8();
