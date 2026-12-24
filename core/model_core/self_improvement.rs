@@ -879,6 +879,42 @@ pub fn format_self_learning_status(store: &LearnedPatternsStore, locale: ReplyLo
     }
 }
 
+/// Formats a plain-language self-audit summary including count of user-indexed web workflow docs.
+pub fn format_self_learning_status_with_docs(
+    store: &LearnedPatternsStore,
+    locale: ReplyLocale,
+    learned_web_docs: usize,
+) -> String {
+    let mut base = format_self_learning_status(store, locale);
+    if learned_web_docs > 0 {
+        let extra = match locale {
+            ReplyLocale::HindiDevanagari => format!(
+                "\n- वेब वर्कफ़्लो डॉक्स: Settings → Training से उपयोगकर्ता द्वारा जोड़े गए {learned_web_docs} संदर्भ लिंक इंडेक्स किए गए हैं।"
+            ),
+            ReplyLocale::Hinglish => format!(
+                "\n- Web workflow docs: Settings → Training se explicitly add kiye gaye {learned_web_docs} reference link indexed hain."
+            ),
+            ReplyLocale::English => format!(
+                "\n- Web workflow docs: {learned_web_docs} explicitly indexed reference link{} from Settings → Training.",
+                if learned_web_docs == 1 { "" } else { "s" }
+            ),
+        };
+        base.push_str(&extra);
+    }
+    base
+}
+
+/// Records a confirmed routing lesson when a tech-choice prompt should route to TechAdvice instead of fallback.
+pub fn record_tech_advice_routing_hint(
+    guard: &PathGuard,
+    root: &Path,
+    prompt_pattern: &str,
+) {
+    let mut store = LearnedPatternsStore::load_or_default(guard, root);
+    store.record_rejected_intent(prompt_pattern, "general_fallback", "tech_advice");
+    let _ = store.save(guard, root);
+}
+
 pub fn record_compile_scan_feedback(
     guard: &PathGuard,
     root: &Path,

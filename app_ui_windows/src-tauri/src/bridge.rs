@@ -13,7 +13,13 @@ use winengine_core::{
     action_executor::{execute_intent_detailed, ActionExecutionContext},
     batch_applier::{BatchStatus, PendingBatch},
     batch_planner_hook::PlanBudget,
-    chat_bridge::{sanitize_assistant_reply, scoped_conversational_reply},
+    chat_bridge::{
+        get_training_internet_enabled as bridge_get_training_internet,
+        learn_repo_snippets_via_bridge, learn_web_workflow_via_bridge,
+        reindex_web_workflow_via_bridge, remove_web_workflow_via_bridge,
+        research_web_topic_via_bridge, sanitize_assistant_reply, scoped_conversational_reply,
+        set_training_internet_setting,
+    },
     compiler_driver::{BatchCheckStatus, BatchDiagnostic, CompilerDriver},
     engine_runner::{
         collect_workspace_file_summary, finish_approved_code_edit, prepare_turn_context_with_file,
@@ -26,7 +32,14 @@ use winengine_core::{
     project_scanner::{scan_folder, scan_workspace, ProjectScanReport},
     runtime_self_check::{readiness_check, EmbeddedRuntime, Readiness},
     sampling_engine::SamplingConfig,
+    self_improvement::{
+        record_compile_scan_feedback, record_diff_review_feedback, DiffFeedbackDecision,
+        LearnedPatternsStore,
+    },
     smoke_runner::{run_offline_smoke, BridgeSources},
+    web_workflow_trainer::{
+        RepoFileSnippet, WebWorkflowActionReply, WebWorkflowEntry, WebWorkflowStore,
+    },
     weight_loader::MountError,
 };
 
@@ -481,7 +494,9 @@ pub async fn handle_chat_message(
         }
 
         let workspace_files = collect_workspace_file_summary(&guard, root, &workspace);
-        let normalized_prompt = normalize_for_intent_routing(prompt);
+        let learned = LearnedPatternsStore::load_or_default(&guard, root);
+        let typo_fixed = learned.apply_typo_corrections(prompt);
+        let normalized_prompt = normalize_for_intent_routing(&typo_fixed);
         let intent = match parse_user_intent(
             &normalized_prompt,
             &IntentContext {
@@ -933,7 +948,21 @@ pub fn scan_project_diagnostics(
     }
     let guard = state.guard();
     let (workspace, _) = active(&state.workspace_root, &guard)?;
-    scan_workspace(&guard, &state.workspace_root, &workspace)
+    let report = scan_workspace(&guard, &state.workspace_root, &workspace)?;
+    let top_area = report
+        .errors
+        .first()
+        .or_else(|| report.unresolved.first())
+        .map(|d| d.file_path.as_str());
+    record_compile_scan_feedback(
+        &guard,
+        &state.workspace_root,
+        report.scanned_files,
+        report.errors.len(),
+        report.unresolved.len(),
+        top_area,
+    );
+    Ok(report)
 }
 
 #[derive(Serialize)]
@@ -992,7 +1021,14 @@ pub async fn resolve_batch_review(
             }
             pending.take().unwrap().1
         };
+        let feedback_scope = batch.paths().next().unwrap_or(&workspace).to_owned();
         if !apply {
+            record_diff_review_feedback(
+                &guard,
+                root,
+                DiffFeedbackDecision::Rejected,
+                &feedback_scope,
+            );
             return Ok(batch.cancel(&guard, root, budget));
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -1014,6 +1050,25 @@ pub async fn resolve_batch_review(
                 }
             },
         );
+        match status {
+            BatchStatus::Applied => {
+                record_diff_review_feedback(
+                    &guard,
+                    root,
+                    DiffFeedbackDecision::Accepted,
+                    &feedback_scope,
+                );
+            }
+            BatchStatus::RolledBack | BatchStatus::RecoveryRequired => {
+                record_diff_review_feedback(
+                    &guard,
+                    root,
+                    DiffFeedbackDecision::RolledBack,
+                    &feedback_scope,
+                );
+            }
+            _ => {}
+        }
         let mut e = state.engine.lock().unwrap();
         e.batch_stop = None;
         if e.epoch == epoch {
@@ -1026,4 +1081,98 @@ pub async fn resolve_batch_review(
     })
     .await
     .map_err(|_| "Could not finish reviewing the batch.".to_owned())?
+}
+
+#[tauri::command]
+pub fn get_training_internet_enabled(state: tauri::State<HostState>) -> bool {
+    let guard = state.guard();
+    bridge_get_training_internet(&guard, &state.workspace_root)
+}
+
+#[tauri::command]
+pub fn set_training_internet_enabled(
+    state: tauri::State<HostState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let guard = state.guard();
+    set_training_internet_setting(&guard, &state.workspace_root, enabled)
+}
+
+#[tauri::command]
+pub fn list_web_workflows(state: tauri::State<HostState>) -> Result<Vec<WebWorkflowEntry>, String> {
+    let guard = state.guard();
+    let store = WebWorkflowStore::load_or_default(&guard, &state.workspace_root);
+    Ok(store.entries)
+}
+
+#[tauri::command]
+pub async fn learn_web_workflow(
+    app: tauri::AppHandle,
+    url: String,
+    excerpt: Option<String>,
+) -> Result<WebWorkflowActionReply, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let guard = state.guard();
+        learn_web_workflow_via_bridge(&guard, &state.workspace_root, &url, excerpt.as_deref())
+    })
+    .await
+    .map_err(|_| "Could not index this workflow link.".to_owned())
+}
+
+#[tauri::command]
+pub async fn reindex_web_workflow(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<WebWorkflowActionReply, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let guard = state.guard();
+        reindex_web_workflow_via_bridge(&guard, &state.workspace_root, &url)
+    })
+    .await
+    .map_err(|_| "Could not re-index this workflow link.".to_owned())
+}
+
+#[tauri::command]
+pub fn remove_web_workflow(
+    state: tauri::State<HostState>,
+    url: String,
+) -> Result<WebWorkflowActionReply, String> {
+    let guard = state.guard();
+    Ok(remove_web_workflow_via_bridge(
+        &guard,
+        &state.workspace_root,
+        &url,
+    ))
+}
+
+#[tauri::command]
+pub async fn research_web_topic(
+    app: tauri::AppHandle,
+    query: String,
+    notes: Option<String>,
+) -> Result<WebWorkflowActionReply, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let guard = state.guard();
+        research_web_topic_via_bridge(&guard, &state.workspace_root, &query, notes.as_deref())
+    })
+    .await
+    .map_err(|_| "Could not research this topic.".to_owned())
+}
+
+#[tauri::command]
+pub async fn learn_repo_snippets(
+    app: tauri::AppHandle,
+    url: String,
+    snippets: Vec<RepoFileSnippet>,
+) -> Result<WebWorkflowActionReply, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let guard = state.guard();
+        learn_repo_snippets_via_bridge(&guard, &state.workspace_root, &url, &snippets)
+    })
+    .await
+    .map_err(|_| "Could not index these repository snippets.".to_owned())
 }

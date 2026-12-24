@@ -463,6 +463,24 @@ pub fn format_advisor_reply(
     out.join("\n")
 }
 
+/// Appends matching user-indexed web workflow references to an advisor reply when relevant.
+pub fn format_advisor_reply_with_workflows(
+    report: &AdvisorReport,
+    locale: ReplyLocale,
+    mode: AdvisorMode,
+    workflow_note: Option<&str>,
+) -> String {
+    let mut text = format_advisor_reply(report, locale, mode);
+    if let Some(note) = workflow_note {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(trimmed);
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -144,6 +144,20 @@ pub fn build_execution_plan(
                 blocked_reason: None,
             }
         }
+        Ok(UserIntent::CreateFromLearnedRepo { query }) => ExecutionPlan {
+            goal,
+            intent_kind: "create_from_learned_repo".to_owned(),
+            detected_languages,
+            target_files,
+            steps: vec![
+                format!("Match `{query}` against locally indexed workflow snapshots."),
+                "Validate up to 6 scaffold target paths under PathGuard and restricted_paths.".to_owned(),
+                "Write starter files via BackupGate and stage diffs for review.".to_owned(),
+            ],
+            requires_backup: true,
+            plan_only,
+            blocked_reason: None,
+        },
         Ok(UserIntent::EditSingleFile { path, .. }) => {
             target_files.push(path.clone());
             let spec = detect_language_spec(path);

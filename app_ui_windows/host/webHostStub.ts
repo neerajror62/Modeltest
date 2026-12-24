@@ -10,6 +10,7 @@ import type {
   BatchReviewStatus,
   BatchReviewSummary,
   DesktopEntry,
+  DiffFeedbackDecision,
   DiffLine,
   ExportManifest,
   FileDiff,
@@ -19,9 +20,41 @@ import type {
   ProjectScanReport,
   ReleaseReadinessSummary,
   RuntimeReadiness,
+  SelfLearningSummary,
+  RepoFileSnippet,
+  WebWorkflowActionReply,
+  WebWorkflowEntry,
+  WebWorkflowStatus,
   WorkspaceSummary,
 } from './bridge';
+import type { ChatTurnReply, RepoFileSnapshot } from './bridge';
 import {
+  buildGitHubRepoSearchUrl,
+  buildTopicResearchUrl,
+  buildWikipediaSearchUrl,
+  distillGitHubSearchToEntry,
+  distillSearchJsonToEntry,
+  distillWikipediaSearchToEntry,
+  extractMavenXmlSummary,
+  extractRepoWorkflowSummary,
+  formatCodeLogicExplanation,
+  formatLearnedWorkflowDetail,
+  isCodeLogicQuery,
+  isNamedWorkflowQuery,
+  isRepoScaffoldCreatePrompt,
+  matchLearnedWorkflows,
+  MAX_REPO_FILE_BYTES,
+  MAX_REPO_FILES,
+  normalizeDocSourceUrls,
+  parseGitHubRepoTarget,
+  repoFilePriority,
+  safeDecodeBase64Text,
+  selectGitHubTreePaths,
+  shouldSkipRepoPath,
+  stableWorkflowId,
+} from './bridge';
+import {
+  answerTechAdviceQuestion,
   buildBasicOrProjectChatReply,
   buildImprovementAdvisorReport,
   buildRepoGraphFromFiles,
@@ -35,15 +68,1158 @@ import {
   formatDeepExplainReply,
   formatProjectCheckSummary,
   isBasicConversationalPrompt,
+  isQuestionOrHowtoPrompt,
   isQuotedOrWordLiteralSearch,
+  isSelfAuditPrompt,
+  isStrictCreatePrompt,
+  isTechAdvicePrompt,
   scanInMemoryProjectFiles,
+  type ReplyLocale,
   type WorkbenchIntentKind,
 } from '../src/state/projectCheckIntent';
 
 const STORAGE_KEY = 'winengine_web_host_state_v1';
+const WEB_WORKFLOWS_STORAGE_KEY = 'winengine_web_workflows_v1';
+const TRAINING_INTERNET_STORAGE_KEY = 'winengine_training_internet_enabled_v1';
+const MAX_WEB_WORKFLOWS = 24;
+const MAX_WEB_FETCH_BYTES = 512 * 1024;
+const MAX_WEB_STORE_BYTES = 256 * 1024;
+const MAX_SCAFFOLD_FILES = 6;
+const WEB_FETCH_TIMEOUT_MS = 8000;
 const MODEL_RAM_MB = 320;
 const MAX_FILE_BYTES = 250_000;
 const SUPPORTED_LANGS = new Set(['rust', 'kotlin', 'cpp', 'java', 'javascript', 'css', 'xml']);
+
+function loadTrainingInternetEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(TRAINING_INTERNET_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveTrainingInternetEnabled(enabled: boolean): boolean {
+  try {
+    window.localStorage.setItem(TRAINING_INTERNET_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Keep non-fatal if storage is blocked
+  }
+  return enabled;
+}
+
+const VALID_SOURCE_MODES = new Set<WebWorkflowEntry['sourceMode']>([
+  'web',
+  'excerpt',
+  'github_repo',
+  'topic_research',
+  'multi_file',
+]);
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function normalizeWebWorkflowEntry(raw: unknown): WebWorkflowEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Record<string, unknown>;
+  const url = typeof item.url === 'string' ? item.url.trim() : '';
+  const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : url || 'Untitled';
+  const host = typeof item.host === 'string' && item.host.trim() ? item.host.trim() : 'local';
+  const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : stableWorkflowId(url || title);
+  if (!url) return null;
+
+  let repoWorkflow: WebWorkflowEntry['repoWorkflow'] = null;
+  if (item.repoWorkflow && typeof item.repoWorkflow === 'object') {
+    const rw = item.repoWorkflow as Record<string, unknown>;
+    const rawSnaps = Array.isArray(rw.fileSnapshots) ? rw.fileSnapshots : [];
+    const fileSnapshots: RepoFileSnapshot[] = [];
+    for (const snapRaw of rawSnaps) {
+      if (!snapRaw || typeof snapRaw !== 'object') continue;
+      const s = snapRaw as Record<string, unknown>;
+      const path = typeof s.path === 'string' ? s.path.trim() : '';
+      if (!path) continue;
+      fileSnapshots.push({
+        path,
+        language: typeof s.language === 'string' && s.language.trim() ? s.language.trim() : 'text',
+        imports: asStringArray(s.imports),
+        keySymbols: asStringArray(s.keySymbols),
+        xmlIds: asStringArray(s.xmlIds),
+        codeExcerpt: typeof s.codeExcerpt === 'string' ? s.codeExcerpt : '',
+      });
+      if (fileSnapshots.length >= 8) break;
+    }
+    repoWorkflow = {
+      stackLanguages: asStringArray(rw.stackLanguages),
+      workspaceModules: asStringArray(rw.workspaceModules),
+      entrypoints: asStringArray(rw.entrypoints),
+      dependencyEdges: asStringArray(rw.dependencyEdges),
+      pipelineStages: asStringArray(rw.pipelineStages),
+      publicSymbols: asStringArray(rw.publicSymbols),
+      markers: asStringArray(rw.markers),
+      filesAnalyzed: typeof rw.filesAnalyzed === 'number' && Number.isFinite(rw.filesAnalyzed)
+        ? Math.max(0, Math.round(rw.filesAnalyzed))
+        : 0,
+      fileSnapshots,
+    };
+  }
+
+  const rawMode = typeof item.sourceMode === 'string' ? item.sourceMode : 'web';
+  const sourceMode = VALID_SOURCE_MODES.has(rawMode as WebWorkflowEntry['sourceMode'])
+    ? (rawMode as WebWorkflowEntry['sourceMode'])
+    : 'web';
+
+  return {
+    id,
+    url,
+    host,
+    title,
+    summary: typeof item.summary === 'string' ? item.summary : '',
+    headings: asStringArray(item.headings),
+    workflowSteps: asStringArray(item.workflowSteps),
+    apiTerms: asStringArray(item.apiTerms),
+    sourceMode,
+    repoWorkflow,
+    topicQuery: typeof item.topicQuery === 'string' ? item.topicQuery : null,
+    updatedAtEpochMs:
+      typeof item.updatedAtEpochMs === 'number' && Number.isFinite(item.updatedAtEpochMs)
+        ? item.updatedAtEpochMs
+        : Date.now(),
+  };
+}
+
+function loadWebWorkflowEntries(): WebWorkflowEntry[] {
+  try {
+    const raw = window.localStorage.getItem(WEB_WORKFLOWS_STORAGE_KEY);
+    if (!raw || raw.length > MAX_WEB_STORE_BYTES) return [];
+    const parsed = JSON.parse(raw) as { entries?: unknown[] };
+    if (!Array.isArray(parsed?.entries)) return [];
+    const normalized: WebWorkflowEntry[] = [];
+    for (const item of parsed.entries) {
+      const clean = normalizeWebWorkflowEntry(item);
+      if (clean) normalized.push(clean);
+      if (normalized.length >= MAX_WEB_WORKFLOWS) break;
+    }
+    return normalized;
+  } catch {
+    return [];
+  }
+}
+
+function saveWebWorkflowEntries(entries: WebWorkflowEntry[]): WebWorkflowEntry[] {
+  const bounded = entries.slice(0, MAX_WEB_WORKFLOWS);
+  try {
+    let payload = { schemaVersion: 1, weightsFrozen: true, entries: bounded };
+    let raw = JSON.stringify(payload);
+    while (raw.length > MAX_WEB_STORE_BYTES && payload.entries.length > 0) {
+      payload = { ...payload, entries: payload.entries.slice(0, -1) };
+      raw = JSON.stringify(payload);
+    }
+    window.localStorage.setItem(WEB_WORKFLOWS_STORAGE_KEY, raw);
+    return payload.entries;
+  } catch {
+    return bounded;
+  }
+}
+
+function isDisallowedIpv4Literal(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || !parts.every((p) => /^\d+$/.test(p))) {
+    return parts.length > 0 && parts.every((p) => /^(0x[0-9a-f]+|\d+)$/i.test(p));
+  }
+  const [a, b, c] = parts.map(Number);
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function isDisallowedIpv6Literal(host: string): boolean {
+  const norm = host.toLowerCase();
+  if (norm === '::1' || norm === '::' || norm === '0:0:0:0:0:0:0:1') return true;
+  if (norm.startsWith('fe80:') || norm.startsWith('fc') || norm.startsWith('fd')) return true;
+  if (norm.startsWith('::ffff:')) {
+    return isDisallowedIpv4Literal(norm.slice('::ffff:'.length));
+  }
+  return false;
+}
+
+function validatePublicHttpsUrl(rawUrl: string): { url: string; host: string } | { error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { error: 'Enter an https:// URL first.' };
+  if (trimmed.length > 1024) return { error: 'URL is too long.' };
+  if (!trimmed.toLowerCase().startsWith('https://')) {
+    return { error: 'Only https:// links are allowed.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { error: 'Enter a valid https:// URL.' };
+  }
+  if (parsed.protocol !== 'https:') return { error: 'Only https:// links are allowed.' };
+  if (parsed.username || parsed.password) {
+    return { error: 'Embedded credentials in URLs are blocked.' };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa') ||
+    host === 'metadata.google.internal'
+  ) {
+    return { error: 'Local and private hosts are blocked.' };
+  }
+  if (host.includes(':')) {
+    if (isDisallowedIpv6Literal(host)) {
+      return { error: 'Loopback and private IP addresses are blocked.' };
+    }
+  } else if (isDisallowedIpv4Literal(host)) {
+    return { error: 'Loopback and private IP addresses are blocked.' };
+  } else if (!host.includes('.')) {
+    return { error: 'Use a fully qualified public https:// domain.' };
+  }
+  return { url: parsed.toString(), host };
+}
+
+function stableWebWorkflowId(url: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < url.length; i++) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `wf_${hash.toString(16).padStart(8, '0')}`;
+}
+
+function extractWebWorkflowEntry(
+  validated: { url: string; host: string },
+  content: string,
+  isHtml: boolean,
+  sourceMode: 'web' | 'excerpt',
+): WebWorkflowEntry {
+  const bounded = content.slice(0, isHtml ? MAX_WEB_FETCH_BYTES : 48_000);
+  let title = validated.host;
+  const headings: string[] = [];
+  let plainText = bounded;
+
+  if (isHtml && typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(bounded, 'text/html');
+    doc.querySelectorAll('script, style, noscript, svg, iframe, template').forEach((n) => n.remove());
+    title = (doc.title || '').trim() || validated.host;
+    doc.querySelectorAll('h1, h2, h3').forEach((el) => {
+      const t = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (t.length >= 3 && t.length <= 160 && !headings.some((h) => h.toLowerCase() === t.toLowerCase()) && headings.length < 8) {
+        headings.push(t);
+      }
+    });
+    plainText = (doc.body?.textContent ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  } else {
+    const lines = bounded.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    if (lines.length > 0) {
+      title = lines[0].replace(/^[#\-*\s]+/, '').slice(0, 120) || validated.host;
+    }
+    for (const line of lines) {
+      if (line.startsWith('#')) {
+        const h = line.replace(/^#+\s*/, '').trim();
+        if (h.length >= 3 && h.length <= 140 && !headings.includes(h) && headings.length < 8) {
+          headings.push(h);
+        }
+      }
+    }
+    plainText = lines.join('\n');
+  }
+
+  const workflowSteps: string[] = [];
+  for (const line of plainText.split('\n')) {
+    const lower = line.toLowerCase();
+    if (line.length < 12 || line.length > 160) continue;
+    if (
+      /^(1\.|2\.|3\.|- |\* |# )/.test(line) ||
+      /\b(step|workflow|pipeline|build|install|configure)\b/.test(lower)
+    ) {
+      const clean = line.replace(/^[#\-*\s]+/, '').trim();
+      if (clean && !workflowSteps.includes(clean) && workflowSteps.length < 6) {
+        workflowSteps.push(clean);
+      }
+    }
+  }
+
+  const apiTerms: string[] = [];
+  for (const tok of plainText.split(/[^A-Za-z0-9_:.-]+/)) {
+    const clean = tok.replace(/^[._-]+|[._-]+$/g, '');
+    if (clean.length < 4 || clean.length > 42) continue;
+    const apiShape =
+      clean.includes('::') ||
+      clean.includes('_') ||
+      (/[A-Z]/.test(clean.slice(1)) && /[a-z]/.test(clean));
+    if (apiShape && !apiTerms.some((t) => t.toLowerCase() === clean.toLowerCase()) && apiTerms.length < 10) {
+      apiTerms.push(clean);
+    }
+  }
+
+  const summaryRaw =
+    plainText.split('\n').filter((l) => l.length >= 20).slice(0, 4).join(' ') ||
+    headings.join(' · ') ||
+    title;
+  const summary = summaryRaw.length > 600 ? `${summaryRaw.slice(0, 600)}…` : summaryRaw;
+
+  return {
+    id: stableWebWorkflowId(validated.url),
+    url: validated.url,
+    host: validated.host,
+    title: title.length > 120 ? `${title.slice(0, 120)}…` : title,
+    summary,
+    headings,
+    workflowSteps,
+    apiTerms,
+    sourceMode,
+    updatedAtEpochMs: Date.now(),
+  };
+}
+
+function matchWebWorkflowsNote(prompt: string): string | null {
+  const entries = loadWebWorkflowEntries();
+  const matched = matchLearnedWorkflows(entries, prompt, 2);
+  if (matched.length === 0) return null;
+  const lines = ['From your learned workflows & research:'];
+  for (const entry of matched) {
+    let detail: string;
+    if (entry.repoWorkflow) {
+      const bits: string[] = [];
+      if (entry.repoWorkflow.stackLanguages.length > 0) {
+        bits.push(`stack: ${entry.repoWorkflow.stackLanguages.slice(0, 3).join(', ')}`);
+      }
+      if (entry.repoWorkflow.pipelineStages.length > 0) {
+        bits.push(`flow: ${entry.repoWorkflow.pipelineStages.join(' -> ')}`);
+      }
+      if (entry.repoWorkflow.dependencyEdges.length > 0) {
+        bits.push(`edges: ${entry.repoWorkflow.dependencyEdges.slice(0, 2).join('; ')}`);
+      }
+      if (entry.repoWorkflow.markers.length > 0) {
+        bits.push(`markers: ${entry.repoWorkflow.markers.length}`);
+      }
+      detail = bits.length > 0 ? bits.join(' | ') : entry.summary.slice(0, 180);
+    } else {
+      detail =
+        entry.workflowSteps[0] ??
+        (entry.headings.length > 0 ? entry.headings.slice(0, 3).join(' · ') : entry.summary.slice(0, 180));
+    }
+    const label =
+      entry.sourceMode === 'topic_research'
+        ? 'Research'
+        : entry.sourceMode === 'github_repo' || entry.sourceMode === 'multi_file'
+          ? 'Repo'
+          : entry.host;
+    lines.push(`- ${entry.title} (${label}): ${detail}`);
+  }
+  return lines.join('\n');
+}
+
+function matchLearnedWorkflowsReply(prompt: string, locale: ReplyLocale): string | null {
+  const entries = loadWebWorkflowEntries();
+  const matched = matchLearnedWorkflows(entries, prompt, 2);
+  if (matched.length === 0) return null;
+  const primary = isCodeLogicQuery(prompt)
+    ? formatCodeLogicExplanation(matched[0], locale)
+    : formatLearnedWorkflowDetail(matched[0], locale);
+  const parts = [primary];
+  if (matched.length > 1) {
+    const extra = matched[1];
+    parts.push(
+      locale === 'hindi'
+        ? `अन्य संबंधित परिणाम: ${extra.title}`
+        : `Also matched: ${extra.title}`,
+    );
+  }
+  return parts.join('\n\n');
+}
+
+function sanitizeScaffoldRelPath(raw: string, wsId: string): string | null {
+  const norm = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm || norm.includes('\0')) return null;
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  for (const seg of parts) {
+    const low = seg.toLowerCase();
+    if (
+      seg === '.' ||
+      seg === '..' ||
+      low === '.env' ||
+      low === '.git' ||
+      low === 'restricted_paths.json' ||
+      low === 'local_paths' ||
+      low === 'node_modules' ||
+      low === 'target'
+    ) {
+      return null;
+    }
+  }
+  const clean = parts.join('/');
+  return isBlockedIntentPath(clean, wsId) ? null : clean;
+}
+
+function scaffoldFilesFromLearnedRepo(
+  prompt: string,
+  wsId: string,
+  prefix: string,
+  files: Record<string, string>,
+  changes: Record<string, [string, string]>,
+  persisted: PersistedState,
+): ChatTurnReply {
+  const entries = loadWebWorkflowEntries();
+  const matched = matchLearnedWorkflows(entries, prompt, 1);
+  if (matched.length === 0) {
+    return {
+      ok: false,
+      reply:
+        'No matching learned repository was found in local Training data. Index it first via Settings -> Training, or specify an explicit filename (for example: create notes.txt).',
+      affectedFiles: [],
+      hasDiff: false,
+    };
+  }
+  const entry = matched[0];
+  const rw = entry.repoWorkflow;
+  const candidates: Array<{ rel: string; content: string }> = [];
+
+  if (rw) {
+    for (const snap of (rw.fileSnapshots ?? []).slice(0, MAX_SCAFFOLD_FILES)) {
+      const safeRel = sanitizeScaffoldRelPath(snap.path, wsId);
+      if (!safeRel || candidates.some((c) => c.rel === safeRel)) continue;
+      let body = snap.codeExcerpt?.trim()
+        ? snap.codeExcerpt.slice(0, MAX_REPO_FILE_BYTES)
+        : synthesizeContentForExtension(safeRel, entry.title);
+      if (!body.endsWith('\n')) body += '\n';
+      candidates.push({ rel: safeRel, content: body });
+    }
+    if (candidates.length === 0) {
+      for (const ep of rw.entrypoints.slice(0, MAX_SCAFFOLD_FILES)) {
+        const safeRel = sanitizeScaffoldRelPath(ep, wsId);
+        if (!safeRel || candidates.some((c) => c.rel === safeRel)) continue;
+        candidates.push({ rel: safeRel, content: synthesizeContentForExtension(safeRel, entry.title) });
+      }
+    }
+    if (candidates.length === 0) {
+      for (const modName of rw.workspaceModules.slice(0, MAX_SCAFFOLD_FILES)) {
+        const safeRel = sanitizeScaffoldRelPath(`${modName}/mod.rs`, wsId);
+        if (!safeRel || candidates.some((c) => c.rel === safeRel)) continue;
+        candidates.push({ rel: safeRel, content: synthesizeContentForExtension(safeRel, entry.title) });
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    const slug = entry.title
+      .replace(/[^A-Za-z0-9_]/g, '')
+      .slice(0, 24)
+      .toLowerCase();
+    const fallbackName = slug ? `${slug}_notes.md` : 'learned_workflow.md';
+    candidates.push({
+      rel: fallbackName,
+      content: `# ${entry.title}\n\nSource: ${entry.url}\n\n${entry.summary}\n`,
+    });
+  }
+
+  const created: string[] = [];
+  let totalLines = 0;
+  for (const item of candidates.slice(0, MAX_SCAFFOLD_FILES)) {
+    const fullPath = `${prefix}${item.rel}`;
+    if (!checkPathAllowed(fullPath) || item.rel in files) continue;
+    files[item.rel] = item.content;
+    changes[fullPath] = ['', item.content];
+    created.push(item.rel);
+    totalLines += item.content.replace(/\r\n/g, '\n').trimEnd().split('\n').length;
+  }
+
+  if (created.length === 0) {
+    return {
+      ok: false,
+      reply: `Matching files from ${entry.title} already exist or are blocked in the active workspace.`,
+      affectedFiles: [],
+      hasDiff: false,
+    };
+  }
+
+  savePersistedState(persisted);
+  return {
+    ok: true,
+    reply: `Created ${created.length} file${created.length === 1 ? '' : 's'} from ${entry.title} (+${totalLines} line${totalLines === 1 ? '' : 's'}): ${created.join(', ')}.`,
+    affectedFiles: created,
+    hasDiff: true,
+  };
+}
+
+function buildRepoEntryInBrowser(
+  validated: { url: string; host: string },
+  title: string,
+  snippets: RepoFileSnippet[],
+  sourceMode: 'github_repo' | 'multi_file',
+): WebWorkflowEntry {
+  const { repoWorkflow, headings, workflowSteps, apiTerms } = extractRepoWorkflowSummary(snippets);
+  const parts: string[] = [];
+  if (repoWorkflow.stackLanguages.length > 0) {
+    parts.push(`Stack: ${repoWorkflow.stackLanguages.join(', ')}`);
+  }
+  if (repoWorkflow.pipelineStages.length > 0) {
+    parts.push(`Flow: ${repoWorkflow.pipelineStages.join(' -> ')}`);
+  }
+  if (repoWorkflow.entrypoints.length > 0) {
+    parts.push(`Entrypoints: ${repoWorkflow.entrypoints.join(', ')}`);
+  }
+  if (repoWorkflow.workspaceModules.length > 0) {
+    parts.push(`Modules: ${repoWorkflow.workspaceModules.join(', ')}`);
+  }
+  if (repoWorkflow.markers.length > 0) {
+    parts.push(`${repoWorkflow.markers.length} TODO/stub markers`);
+  }
+  const rawSummary = parts.join(' · ') || title;
+  return {
+    id: stableWorkflowId(validated.url),
+    url: validated.url,
+    host: validated.host,
+    title: title.length > 120 ? `${title.slice(0, 120)}…` : title,
+    summary: rawSummary.length > 600 ? `${rawSummary.slice(0, 600)}…` : rawSummary,
+    headings,
+    workflowSteps,
+    apiTerms,
+    sourceMode,
+    repoWorkflow,
+    topicQuery: null,
+    updatedAtEpochMs: Date.now(),
+  };
+}
+
+async function fetchBoundedTextWithStatus(
+  url: string,
+  maxBytes: number,
+): Promise<{ ok: true; text: string; contentType: string } | { ok: false; status: WebWorkflowStatus; message: string }> {
+  if (!loadTrainingInternetEnabled()) {
+    return {
+      ok: false,
+      status: 'offline',
+      message: 'Turn on Internet for Training to fetch web links, or paste text below to index locally.',
+    };
+  }
+  const check = validatePublicHttpsUrl(url);
+  if ('error' in check) {
+    return { ok: false, status: 'blocked', message: check.error };
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), WEB_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(check.url, {
+      method: 'GET',
+      mode: 'cors',
+      credentials: 'omit',
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (response.status === 429 || response.status === 403) {
+      const remaining = response.headers.get('x-ratelimit-remaining');
+      if (response.status === 429 || remaining === '0') {
+        return {
+          ok: false,
+          status: 'rate_limited',
+          message: 'Rate limited by the remote host. Wait a moment or paste file snippets below to index locally.',
+        };
+      }
+      return {
+        ok: false,
+        status: 'offline',
+        message: `Offline / CORS blocked (status ${response.status}). Paste snippets below to index locally.`,
+      };
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: 'offline',
+        message: `Offline / CORS blocked (status ${response.status}). Paste snippets below to index locally.`,
+      };
+    }
+    const contentLengthHeader = response.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes * 2) {
+        return { ok: false, status: 'blocked', message: 'Remote file exceeded maximum size cap.' };
+      }
+    }
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    const text = (await response.text()).slice(0, maxBytes);
+    return { ok: true, text, contentType };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 'offline',
+        message: 'Offline / request timed out. Paste snippets below to index locally.',
+      };
+    }
+    return {
+      ok: false,
+      status: 'cors_blocked',
+      message: 'Offline / CORS blocked. Paste snippets or notes below to index locally.',
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function fetchGitHubRepoInBrowser(
+  validated: { url: string; host: string },
+  existing: WebWorkflowEntry[],
+): Promise<WebWorkflowActionReply | null> {
+  const target = parseGitHubRepoTarget(validated.url);
+  if (!target) return null;
+
+  if (target.isBlob) {
+    const filePath = target.subpath ?? 'README.md';
+    const isCode = repoFilePriority(filePath) !== null && (repoFilePriority(filePath) ?? 9) <= 2 && !filePath.toLowerCase().endsWith('.md');
+    if (!isCode) return null;
+    const rawUrl = `https://raw.githubusercontent.com/${target.owner}/${target.repo}/${target.branch ?? 'main'}/${filePath}`;
+    const res = await fetchBoundedTextWithStatus(rawUrl, MAX_REPO_FILE_BYTES);
+    if (!res.ok) {
+      return {
+        status: res.status,
+        message: res.message,
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: loadTrainingInternetEnabled(),
+      };
+    }
+    const entry = buildRepoEntryInBrowser(
+      validated,
+      `${target.owner}/${target.repo}:${filePath}`,
+      [{ path: filePath, content: res.text }],
+      'github_repo',
+    );
+    const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.url.toLowerCase() !== entry.url.toLowerCase())]);
+    return {
+      status: 'indexed',
+      message: `Indexed workflow from ${entry.title}.`,
+      entry,
+      entries: saved,
+      trainingInternetEnabled: true,
+    };
+  }
+
+  const candidateRefs: string[] = target.branch ? [target.branch] : ['main', 'master'];
+  let chosenRef: string | null = null;
+  let selectedPaths: string[] = [];
+  let attemptedDefault = false;
+  let lastStatus: WebWorkflowStatus = 'cors_blocked';
+  let lastMessage = 'Offline / CORS blocked. Paste source file snippets below to build a RepoWorkflowSummary locally.';
+
+  for (let i = 0; i < candidateRefs.length; i++) {
+    const refName = candidateRefs[i];
+    const treeUrl = `https://api.github.com/repos/${target.owner}/${target.repo}/git/trees/${refName}?recursive=1`;
+    const treeRes = await fetchBoundedTextWithStatus(treeUrl, MAX_WEB_FETCH_BYTES);
+    if (treeRes.ok) {
+      const paths = selectGitHubTreePaths(treeRes.text, target.subpath, MAX_REPO_FILES);
+      if (paths.length > 0) {
+        chosenRef = refName;
+        selectedPaths = paths;
+        break;
+      }
+    } else if (treeRes.status === 'rate_limited') {
+      return {
+        status: 'rate_limited',
+        message: treeRes.message,
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: loadTrainingInternetEnabled(),
+      };
+    } else {
+      lastStatus = treeRes.status;
+      lastMessage = treeRes.message;
+    }
+
+    if (!chosenRef && i === candidateRefs.length - 1 && !attemptedDefault && !target.branch) {
+      attemptedDefault = true;
+      const metaRes = await fetchBoundedTextWithStatus(
+        `https://api.github.com/repos/${target.owner}/${target.repo}`,
+        64 * 1024,
+      );
+      if (metaRes.ok) {
+        try {
+          const meta = JSON.parse(metaRes.text) as { default_branch?: string };
+          if (meta.default_branch && !candidateRefs.includes(meta.default_branch)) {
+            candidateRefs.push(meta.default_branch);
+          }
+        } catch {
+          // Ignore malformed metadata response
+        }
+      } else if (metaRes.status === 'rate_limited') {
+        return {
+          status: 'rate_limited',
+          message: metaRes.message,
+          entry: null,
+          entries: existing,
+          trainingInternetEnabled: loadTrainingInternetEnabled(),
+        };
+      }
+    }
+  }
+
+  if (!chosenRef || selectedPaths.length === 0) {
+    return {
+      status: lastStatus,
+      message: lastMessage,
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: loadTrainingInternetEnabled(),
+    };
+  }
+
+  const fetched: RepoFileSnippet[] = [];
+  for (const relPath of selectedPaths.slice(0, MAX_REPO_FILES)) {
+    const rawUrl = `https://raw.githubusercontent.com/${target.owner}/${target.repo}/${chosenRef}/${relPath}`;
+    const fileRes = await fetchBoundedTextWithStatus(rawUrl, MAX_REPO_FILE_BYTES);
+    if (fileRes.ok && fileRes.text.trim() && !fileRes.text.includes('\0')) {
+      fetched.push({ path: relPath, content: fileRes.text });
+    } else if (!fileRes.ok && fileRes.status === 'rate_limited') {
+      if (fetched.length === 0) {
+        return {
+          status: 'rate_limited',
+          message: fileRes.message,
+          entry: null,
+          entries: existing,
+          trainingInternetEnabled: loadTrainingInternetEnabled(),
+        };
+      }
+      break;
+    }
+  }
+
+  if (fetched.length === 0) {
+    return {
+      status: lastStatus,
+      message: lastMessage,
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: loadTrainingInternetEnabled(),
+    };
+  }
+  const entry = buildRepoEntryInBrowser(
+    validated,
+    `${target.owner}/${target.repo} (${fetched.length} files)`,
+    fetched,
+    'github_repo',
+  );
+  const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.url.toLowerCase() !== entry.url.toLowerCase())]);
+  return {
+    status: 'indexed',
+    message: `Indexed ${fetched.length} source files from ${target.owner}/${target.repo}.`,
+    entry,
+    entries: saved,
+    trainingInternetEnabled: true,
+  };
+}
+
+function learnRepoSnippetsInBrowser(rawUrl: string, snippets: RepoFileSnippet[]): WebWorkflowActionReply {
+  const existing = loadWebWorkflowEntries();
+  const internetOn = loadTrainingInternetEnabled();
+  const validated = validatePublicHttpsUrl(rawUrl);
+  if ('error' in validated) {
+    return {
+      status: 'blocked',
+      message: validated.error,
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: internetOn,
+    };
+  }
+  const clean = snippets
+    .filter((s) => s.path.trim() && s.content.trim().length >= 4 && !shouldSkipRepoPath(s.path))
+    .slice(0, MAX_REPO_FILES)
+    .map((s) => ({
+      path: s.path.trim().replace(/\\/g, '/'),
+      content: s.content.slice(0, MAX_REPO_FILE_BYTES),
+    }));
+  if (clean.length === 0) {
+    return {
+      status: 'idle',
+      message: 'Add at least one valid file path and code snippet to index locally.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: internetOn,
+    };
+  }
+  const target = parseGitHubRepoTarget(validated.url);
+  const title = target
+    ? `${target.owner}/${target.repo} (${clean.length} files)`
+    : `${validated.host} (${clean.length} files)`;
+  const entry = buildRepoEntryInBrowser(validated, title, clean, 'multi_file');
+  const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.url.toLowerCase() !== entry.url.toLowerCase())]);
+  return {
+    status: 'indexed',
+    message: `Indexed ${clean.length} source file(s) locally for ${entry.host}.`,
+    entry,
+    entries: saved,
+    trainingInternetEnabled: internetOn,
+  };
+}
+
+async function researchTopicInBrowser(rawQuery: string, rawNotes?: string): Promise<WebWorkflowActionReply> {
+  const existing = loadWebWorkflowEntries();
+  const internetOn = loadTrainingInternetEnabled();
+  const query = rawQuery.trim().slice(0, 200);
+  const notes = rawNotes?.trim() ?? '';
+
+  if (query.length < 3) {
+    return {
+      status: 'idle',
+      message: 'Enter a research topic (at least 3 characters) first.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: internetOn,
+    };
+  }
+
+  // Pasted research notes always index locally even when internet is OFF.
+  if (notes.length > 0) {
+    if (notes.length < 12) {
+      return {
+        status: 'idle',
+        message: 'Paste at least 12 characters of research notes to index locally.',
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: internetOn,
+      };
+    }
+    const searchUrl = buildTopicResearchUrl(query) ?? `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json`;
+    const extracted = extractWebWorkflowEntry({ url: searchUrl, host: 'web-research' }, notes, false, 'excerpt');
+    const entry: WebWorkflowEntry = {
+      ...extracted,
+      id: stableWorkflowId(`topic:${query.toLowerCase()}`),
+      title: query.slice(0, 120),
+      sourceMode: 'topic_research',
+      repoWorkflow: null,
+      topicQuery: query,
+    };
+    const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.id !== entry.id)]);
+    return {
+      status: 'indexed',
+      message: `Indexed local research notes for "${query}".`,
+      entry,
+      entries: saved,
+      trainingInternetEnabled: internetOn,
+    };
+  }
+
+  if (!internetOn) {
+    return {
+      status: 'offline',
+      message: 'Turn on Internet for Training to research topics online, or paste notes below to index locally.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: false,
+    };
+  }
+
+  const searchUrl = buildTopicResearchUrl(query);
+  const githubSearchUrl = buildGitHubRepoSearchUrl(query);
+  const wikiSearchUrl = buildWikipediaSearchUrl(query);
+  if (!searchUrl && !githubSearchUrl && !wikiSearchUrl) {
+    return {
+      status: 'blocked',
+      message: 'Enter a valid research topic.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+
+  let sawCorsBlock = false;
+  let rateLimitMsg: string | null = null;
+
+  const trySources: Array<{
+    url: string | null;
+    label: string;
+    distill: (url: string, body: string) => WebWorkflowEntry | null;
+  }> = [
+    {
+      url: searchUrl,
+      label: 'web search',
+      distill: (u, body) => distillSearchJsonToEntry(query, u, body),
+    },
+    {
+      url: githubSearchUrl,
+      label: 'GitHub search',
+      distill: (u, body) => distillGitHubSearchToEntry(query, u, body),
+    },
+    {
+      url: wikiSearchUrl,
+      label: 'Wikipedia',
+      distill: (u, body) => distillWikipediaSearchToEntry(query, u, body),
+    },
+  ];
+
+  for (const src of trySources) {
+    if (!src.url) continue;
+    if (!loadTrainingInternetEnabled()) {
+      return {
+        status: 'offline',
+        message: 'Turn on Internet for Training to research topics online, or paste notes below to index locally.',
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: false,
+      };
+    }
+    const res = await fetchBoundedTextWithStatus(src.url, MAX_WEB_FETCH_BYTES);
+    if (!res.ok) {
+      if (res.status === 'rate_limited') {
+        rateLimitMsg = res.message;
+      } else if (res.status === 'cors_blocked' || res.status === 'offline') {
+        sawCorsBlock = true;
+      }
+      continue;
+    }
+    const distilled = src.distill(src.url, res.text);
+    if (distilled) {
+      const saved = saveWebWorkflowEntries([distilled, ...existing.filter((e) => e.id !== distilled.id)]);
+      return {
+        status: 'indexed',
+        message: `Indexed research workflow for "${query}" via ${src.label}.`,
+        entry: distilled,
+        entries: saved,
+        trainingInternetEnabled: true,
+      };
+    }
+  }
+
+  if (rateLimitMsg && !sawCorsBlock) {
+    return {
+      status: 'rate_limited',
+      message: rateLimitMsg,
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+  if (sawCorsBlock) {
+    return {
+      status: 'cors_blocked',
+      message: 'Offline / CORS blocked. Paste search results or notes in the box below to index locally.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+  return {
+    status: 'offline',
+    message: 'No summary returned for this topic. Paste search results or notes below to index locally.',
+    entry: null,
+    entries: existing,
+    trainingInternetEnabled: true,
+  };
+}
+
+async function learnWebWorkflowInBrowser(rawUrl: string, excerpt?: string): Promise<WebWorkflowActionReply> {
+  const existing = loadWebWorkflowEntries();
+  const internetOn = loadTrainingInternetEnabled();
+  const trimmedExcerpt = excerpt?.trim() ?? '';
+
+  // Pasted documentation excerpts always index locally even when training internet is OFF.
+  if (trimmedExcerpt.length > 0) {
+    const validated = validatePublicHttpsUrl(rawUrl);
+    if ('error' in validated) {
+      return {
+        status: 'blocked',
+        message: validated.error,
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: internetOn,
+      };
+    }
+    if (trimmedExcerpt.length < 12) {
+      return {
+        status: 'idle',
+        message: 'Paste at least 12 characters of documentation text to index locally.',
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: internetOn,
+      };
+    }
+    const looksMavenXml =
+      /<(project|metadata)\b/i.test(trimmedExcerpt) &&
+      /<(artifactId|dependencies|versioning)\b/i.test(trimmedExcerpt);
+    const looksHtml = !looksMavenXml && /<(html|h1|h2|p)\b/i.test(trimmedExcerpt);
+    const entry = looksMavenXml
+      ? extractMavenXmlSummary(validated.url, validated.host, trimmedExcerpt, 'excerpt')
+      : extractWebWorkflowEntry(validated, trimmedExcerpt, looksHtml, 'excerpt');
+    const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.url.toLowerCase() !== entry.url.toLowerCase())]);
+    return {
+      status: 'indexed',
+      message: `Indexed pasted documentation excerpt for ${entry.host}.`,
+      entry,
+      entries: saved,
+      trainingInternetEnabled: internetOn,
+    };
+  }
+
+  // Hard offline-first gate: never touch fetch when trainingInternetEnabled is false.
+  if (!internetOn) {
+    return {
+      status: 'offline',
+      message: 'Turn on Internet for Training to fetch web links, or paste text below to index locally.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: false,
+    };
+  }
+
+  const validated = validatePublicHttpsUrl(rawUrl);
+  if ('error' in validated) {
+    return {
+      status: 'blocked',
+      message: validated.error,
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+
+  // Try GitHub source-code tree discovery first for repo/tree/code-blob URLs.
+  const ghResult = await fetchGitHubRepoInBrowser(validated, existing);
+  if (ghResult !== null) {
+    return ghResult;
+  }
+
+  const candidates = normalizeDocSourceUrls(validated.url);
+  if (candidates.length === 0) {
+    return {
+      status: 'blocked',
+      message: 'Only public https:// documentation URLs are allowed.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+
+  let lastStatus: number | null = null;
+  let lastWasBlocked = false;
+
+  for (const candidate of candidates) {
+    // Re-check training internet gate immediately before every outbound fetch.
+    if (!loadTrainingInternetEnabled()) {
+      return {
+        status: 'offline',
+        message: 'Turn on Internet for Training to fetch web links, or paste text below to index locally.',
+        entry: null,
+        entries: existing,
+        trainingInternetEnabled: false,
+      };
+    }
+
+    const candidateCheck = validatePublicHttpsUrl(candidate.url);
+    if ('error' in candidateCheck) {
+      lastWasBlocked = true;
+      continue;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), WEB_FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(candidateCheck.url, {
+        method: 'GET',
+        mode: 'cors',
+        credentials: 'omit',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        lastStatus = response.status;
+        continue;
+      }
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader) {
+        const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_WEB_FETCH_BYTES * 2) {
+          continue;
+        }
+      }
+
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+      const rawText = (await response.text()).slice(0, MAX_WEB_FETCH_BYTES);
+      if (!rawText.trim()) continue;
+
+      let entry: WebWorkflowEntry;
+      if (candidate.kind === 'maven_xml') {
+        entry = extractMavenXmlSummary(validated.url, validated.host, rawText, 'web');
+      } else if (candidate.kind === 'base64_text') {
+        const decoded = safeDecodeBase64Text(rawText, MAX_WEB_FETCH_BYTES);
+        if (decoded !== null) {
+          entry = extractWebWorkflowEntry(validated, decoded, false, 'web');
+        } else if (!rawText.includes('\0')) {
+          entry = extractWebWorkflowEntry(validated, rawText, false, 'web');
+        } else {
+          continue;
+        }
+      } else {
+        const isHtml = contentType.includes('html') || (!contentType.includes('text/plain') && !contentType.includes('markdown'));
+        entry = extractWebWorkflowEntry(validated, rawText, isHtml, 'web');
+      }
+
+      const saved = saveWebWorkflowEntries([entry, ...existing.filter((e) => e.url.toLowerCase() !== entry.url.toLowerCase())]);
+      return {
+        status: 'indexed',
+        message: `Indexed workflow from ${entry.host}.`,
+        entry,
+        entries: saved,
+        trainingInternetEnabled: true,
+      };
+    } catch {
+      // Try next fallback candidate (e.g., master README or Google Maven)
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  if (lastWasBlocked && lastStatus === null) {
+    return {
+      status: 'blocked',
+      message: 'Normalized documentation URL was blocked by local host safety rules.',
+      entry: null,
+      entries: existing,
+      trainingInternetEnabled: true,
+    };
+  }
+
+  return {
+    status: 'offline',
+    message: 'Offline / CORS blocked. Paste a documentation excerpt below to index it locally.',
+    entry: null,
+    entries: existing,
+    trainingInternetEnabled: true,
+  };
+}
+
+function removeWebWorkflowInBrowser(rawUrl: string): WebWorkflowActionReply {
+  const existing = loadWebWorkflowEntries();
+  const next = existing.filter((e) => e.url.toLowerCase() !== rawUrl.trim().toLowerCase());
+  const saved = saveWebWorkflowEntries(next);
+  return {
+    status: 'idle',
+    message: next.length < existing.length ? 'Removed learned link.' : 'Link was not found.',
+    entry: null,
+    entries: saved,
+    trainingInternetEnabled: loadTrainingInternetEnabled(),
+  };
+}
 
 interface WorkspaceFiles {
   [relativePath: string]: string;
@@ -133,9 +1309,19 @@ function loadPersistedState(): PersistedState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as PersistedState;
-      if (parsed && typeof parsed.active_workspace_id === 'string' && Array.isArray(parsed.workspaces)) {
-        return parsed;
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      if (
+        parsed &&
+        typeof parsed.active_workspace_id === 'string' &&
+        Array.isArray(parsed.workspaces) &&
+        Array.isArray(parsed.restricted_paths) &&
+        Array.isArray(parsed.plugins) &&
+        parsed.filesByWorkspace &&
+        typeof parsed.filesByWorkspace === 'object' &&
+        parsed.changesByWorkspace &&
+        typeof parsed.changesByWorkspace === 'object'
+      ) {
+        return parsed as PersistedState;
       }
     }
   } catch {
@@ -159,6 +1345,486 @@ let pendingBatch: PendingBatchState | null = null;
 let batchRevision = 0;
 const cancelledRequests = new Set<number>();
 const localFolderFiles = new Map<string, File>();
+
+// =========================================================================
+// Bounded Self-Learning & Self-Improvement Store (mirrors self_improvement.rs)
+// Base model weights stay strictly frozen/read-only.
+// =========================================================================
+const LEARNED_PATTERNS_KEY = 'winengine_learned_patterns_v1';
+const LEARNED_MAX_BYTES = 64 * 1024;
+const LEARNED_MAX_TYPOS = 64;
+const LEARNED_MAX_REJECTED = 48;
+const LEARNED_MAX_HINTS = 48;
+const LEARNED_QUARANTINE_THRESHOLD = 3;
+
+interface TypoEntry {
+  typo: string;
+  canonical: string;
+  confirmed_count: number;
+  failure_count: number;
+  quarantined: boolean;
+}
+
+interface RejectedIntentEntry {
+  prompt_pattern: string;
+  wrong_intent: string;
+  preferred_intent: string;
+  reject_count: number;
+  quarantined: boolean;
+}
+
+interface RulebookHintEntry {
+  id: string;
+  scope: string;
+  hint: string;
+  source: string;
+  score: number;
+  successes: number;
+  failures: number;
+  quarantined: boolean;
+}
+
+interface LearnedStats {
+  compile_scans: number;
+  compile_clean_runs: number;
+  compile_issues_seen: number;
+  diffs_accepted: number;
+  diffs_rejected: number;
+  diff_rollbacks: number;
+  baseline_regressions: number;
+  quarantined_patterns: number;
+}
+
+interface LearnedPatternsState {
+  schema_version: 1;
+  weights_frozen: true;
+  typo_corrections: TypoEntry[];
+  rejected_intents: RejectedIntentEntry[];
+  ranked_hints: RulebookHintEntry[];
+  stats: LearnedStats;
+}
+
+const DEFAULT_SEED_TYPOS: Array<[string, string]> = [
+  ['chack', 'check'],
+  ['cek', 'check'],
+  ['cane', 'can'],
+  ['cretae', 'create'],
+  ['improv', 'improve'],
+  ['architecure', 'architecture'],
+];
+
+function cleanLearnedField(raw: string, maxLen: number): string {
+  return raw
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function createDefaultLearnedState(): LearnedPatternsState {
+  return {
+    schema_version: 1,
+    weights_frozen: true,
+    typo_corrections: DEFAULT_SEED_TYPOS.map(([typo, canonical]) => ({
+      typo,
+      canonical,
+      confirmed_count: 1,
+      failure_count: 0,
+      quarantined: false,
+    })),
+    rejected_intents: [],
+    ranked_hints: [],
+    stats: {
+      compile_scans: 0,
+      compile_clean_runs: 0,
+      compile_issues_seen: 0,
+      diffs_accepted: 0,
+      diffs_rejected: 0,
+      diff_rollbacks: 0,
+      baseline_regressions: 0,
+      quarantined_patterns: 0,
+    },
+  };
+}
+
+function enforceLearnedBounds(state: LearnedPatternsState): void {
+  state.schema_version = 1;
+  state.weights_frozen = true;
+
+  for (const [typo, canonical] of DEFAULT_SEED_TYPOS) {
+    if (!state.typo_corrections.some((t) => t.typo.toLowerCase() === typo)) {
+      state.typo_corrections.push({
+        typo,
+        canonical,
+        confirmed_count: 1,
+        failure_count: 0,
+        quarantined: false,
+      });
+    }
+  }
+
+  state.typo_corrections = state.typo_corrections
+    .map((e) => {
+      const typo = cleanLearnedField(e.typo.toLowerCase(), 48);
+      const canonical = cleanLearnedField(e.canonical.toLowerCase(), 48);
+      const failure_count = Math.max(0, Number(e.failure_count) || 0);
+      return {
+        typo,
+        canonical,
+        confirmed_count: Math.max(0, Number(e.confirmed_count) || 0),
+        failure_count,
+        quarantined: Boolean(e.quarantined) || failure_count >= LEARNED_QUARANTINE_THRESHOLD || !typo || !canonical,
+      };
+    })
+    .filter((e) => e.typo && e.canonical)
+    .slice(-LEARNED_MAX_TYPOS);
+
+  state.rejected_intents = state.rejected_intents
+    .map((r) => ({
+      prompt_pattern: cleanLearnedField(r.prompt_pattern.toLowerCase(), 200),
+      wrong_intent: cleanLearnedField(r.wrong_intent, 64),
+      preferred_intent: cleanLearnedField(r.preferred_intent, 64),
+      reject_count: Math.max(1, Number(r.reject_count) || 1),
+      quarantined: Boolean(r.quarantined),
+    }))
+    .filter((r) => r.prompt_pattern && r.wrong_intent && r.preferred_intent)
+    .slice(-LEARNED_MAX_REJECTED);
+
+  state.ranked_hints = state.ranked_hints
+    .map((h) => {
+      const failures = Math.max(0, Number(h.failures) || 0);
+      const score = Math.max(-20, Math.min(100, Number(h.score) || 0));
+      return {
+        id: cleanLearnedField(h.id, 64),
+        scope: cleanLearnedField(h.scope.toLowerCase(), 48) || 'workspace',
+        hint: cleanLearnedField(h.hint, 200),
+        source: cleanLearnedField(h.source, 32),
+        score,
+        successes: Math.max(0, Number(h.successes) || 0),
+        failures,
+        quarantined: Boolean(h.quarantined) || failures >= LEARNED_QUARANTINE_THRESHOLD || score <= -5,
+      };
+    })
+    .filter((h) => h.id && h.hint)
+    .sort((a, b) => Number(a.quarantined) - Number(b.quarantined) || b.score - a.score || b.successes - a.successes)
+    .slice(0, LEARNED_MAX_HINTS);
+}
+
+function loadLearnedState(): LearnedPatternsState {
+  try {
+    const raw = window.localStorage.getItem(LEARNED_PATTERNS_KEY);
+    if (!raw) return createDefaultLearnedState();
+    if (raw.length > LEARNED_MAX_BYTES) {
+      const clean = createDefaultLearnedState();
+      clean.stats.quarantined_patterns += 1;
+      saveLearnedState(clean);
+      return clean;
+    }
+    const parsed = JSON.parse(raw) as Partial<LearnedPatternsState>;
+    if (!parsed || parsed.weights_frozen !== true || !Array.isArray(parsed.typo_corrections)) {
+      const clean = createDefaultLearnedState();
+      clean.stats.quarantined_patterns += 1;
+      saveLearnedState(clean);
+      return clean;
+    }
+    const state: LearnedPatternsState = {
+      schema_version: 1,
+      weights_frozen: true,
+      typo_corrections: parsed.typo_corrections,
+      rejected_intents: Array.isArray(parsed.rejected_intents) ? parsed.rejected_intents : [],
+      ranked_hints: Array.isArray(parsed.ranked_hints) ? parsed.ranked_hints : [],
+      stats: {
+        compile_scans: Math.max(0, Number(parsed.stats?.compile_scans) || 0),
+        compile_clean_runs: Math.max(0, Number(parsed.stats?.compile_clean_runs) || 0),
+        compile_issues_seen: Math.max(0, Number(parsed.stats?.compile_issues_seen) || 0),
+        diffs_accepted: Math.max(0, Number(parsed.stats?.diffs_accepted) || 0),
+        diffs_rejected: Math.max(0, Number(parsed.stats?.diffs_rejected) || 0),
+        diff_rollbacks: Math.max(0, Number(parsed.stats?.diff_rollbacks) || 0),
+        baseline_regressions: Math.max(0, Number(parsed.stats?.baseline_regressions) || 0),
+        quarantined_patterns: Math.max(0, Number(parsed.stats?.quarantined_patterns) || 0),
+      },
+    };
+    enforceLearnedBounds(state);
+    return state;
+  } catch {
+    const clean = createDefaultLearnedState();
+    clean.stats.quarantined_patterns += 1;
+    return clean;
+  }
+}
+
+function saveLearnedState(state: LearnedPatternsState): void {
+  try {
+    enforceLearnedBounds(state);
+    const encoded = JSON.stringify(state);
+    if (encoded.length <= LEARNED_MAX_BYTES) {
+      window.localStorage.setItem(LEARNED_PATTERNS_KEY, encoded);
+    }
+  } catch {
+    // Ignore browser storage quota/availability errors.
+  }
+}
+
+let learnedState = loadLearnedState();
+
+function applyLearnedTypos(prompt: string): string {
+  const trimmed = prompt.trim();
+  if (!trimmed || trimmed.startsWith('/')) return trimmed;
+  const active = learnedState.typo_corrections.filter((t) => !t.quarantined);
+  if (active.length === 0) return trimmed;
+  return trimmed
+    .split(/\s+/)
+    .map((token) => {
+      if (
+        token.includes('/') ||
+        token.includes('\\') ||
+        token.includes('.') ||
+        token.startsWith('"') ||
+        token.startsWith("'") ||
+        token.startsWith('`')
+      ) {
+        return token;
+      }
+      const match = /^([^a-zA-Z0-9]*)([a-zA-Z0-9]+)([^a-zA-Z0-9]*)$/.exec(token);
+      if (!match) return token;
+      const [, prefix, core, suffix] = match;
+      const found = active.find((t) => t.typo === core.toLowerCase());
+      return found ? `${prefix}${found.canonical}${suffix}` : token;
+    })
+    .join(' ');
+}
+
+function upsertLearnedHint(id: string, scope: string, hint: string, source: string, succeeded: boolean): void {
+  const cleanId = cleanLearnedField(id, 64);
+  const cleanScope = cleanLearnedField(scope.toLowerCase(), 48) || 'workspace';
+  const cleanHint = cleanLearnedField(hint, 200);
+  if (!cleanId || !cleanHint) return;
+  const existing = learnedState.ranked_hints.find((h) => h.id === cleanId);
+  if (existing) {
+    existing.hint = cleanHint;
+    existing.source = cleanLearnedField(source, 32);
+    if (succeeded) {
+      existing.successes += 1;
+      existing.score = Math.min(100, existing.score + 2);
+    } else {
+      existing.failures += 1;
+      existing.score = Math.max(-20, existing.score - 3);
+      if ((existing.failures >= LEARNED_QUARANTINE_THRESHOLD || existing.score <= -5) && !existing.quarantined) {
+        existing.quarantined = true;
+        learnedState.stats.quarantined_patterns += 1;
+      }
+    }
+  } else {
+    learnedState.ranked_hints.push({
+      id: cleanId,
+      scope: cleanScope,
+      hint: cleanHint,
+      source: cleanLearnedField(source, 32),
+      score: succeeded ? 2 : -1,
+      successes: succeeded ? 1 : 0,
+      failures: succeeded ? 0 : 1,
+      quarantined: false,
+    });
+  }
+  saveLearnedState(learnedState);
+}
+
+function getLearnedSummary(): SelfLearningSummary {
+  const active_typo_rules = learnedState.typo_corrections.filter((t) => !t.quarantined).length;
+  const active_rejected_guards = learnedState.rejected_intents.filter((r) => !r.quarantined).length;
+  const active_hints = learnedState.ranked_hints.filter((h) => !h.quarantined).length;
+  const quarantined_items =
+    learnedState.stats.quarantined_patterns +
+    learnedState.typo_corrections.filter((t) => t.quarantined).length +
+    learnedState.ranked_hints.filter((h) => h.quarantined).length;
+  return {
+    weights_frozen: true,
+    active_typo_rules,
+    active_rejected_guards,
+    active_hints,
+    quarantined_items,
+    compile_scans: learnedState.stats.compile_scans,
+    diffs_accepted: learnedState.stats.diffs_accepted,
+    diffs_rejected: learnedState.stats.diffs_rejected,
+    diff_rollbacks: learnedState.stats.diff_rollbacks,
+    baseline_regressions: learnedState.stats.baseline_regressions,
+  };
+}
+
+function recordTypoCorrectionInternal(typo: string, canonical: string, confirmed: boolean): SelfLearningSummary {
+  const t = cleanLearnedField(typo.toLowerCase(), 48);
+  const c = cleanLearnedField(canonical.toLowerCase(), 48);
+  if (t && c && t !== c) {
+    const existing = learnedState.typo_corrections.find((e) => e.typo === t);
+    if (existing) {
+      if (confirmed) {
+        existing.canonical = c;
+        existing.confirmed_count += 1;
+        if (existing.failure_count > 0) existing.failure_count -= 1;
+      } else {
+        existing.failure_count += 1;
+        if (existing.failure_count >= LEARNED_QUARANTINE_THRESHOLD && !existing.quarantined) {
+          existing.quarantined = true;
+          learnedState.stats.quarantined_patterns += 1;
+        }
+      }
+    } else {
+      learnedState.typo_corrections.push({
+        typo: t,
+        canonical: c,
+        confirmed_count: confirmed ? 1 : 0,
+        failure_count: confirmed ? 0 : 1,
+        quarantined: false,
+      });
+    }
+    saveLearnedState(learnedState);
+  }
+  return getLearnedSummary();
+}
+
+function recordRejectedIntentInternal(
+  promptPattern: string,
+  wrongIntent: string,
+  preferredIntent: string,
+): SelfLearningSummary {
+  const pat = cleanLearnedField(promptPattern.toLowerCase(), 200);
+  const wrong = cleanLearnedField(wrongIntent, 64);
+  const preferred = cleanLearnedField(preferredIntent, 64);
+  if (pat && wrong && preferred) {
+    const existing = learnedState.rejected_intents.find(
+      (r) => r.prompt_pattern === pat && r.wrong_intent === wrong,
+    );
+    if (existing) {
+      existing.preferred_intent = preferred;
+      existing.reject_count += 1;
+    } else {
+      learnedState.rejected_intents.push({
+        prompt_pattern: pat,
+        wrong_intent: wrong,
+        preferred_intent: preferred,
+        reject_count: 1,
+        quarantined: false,
+      });
+    }
+    saveLearnedState(learnedState);
+  }
+  return getLearnedSummary();
+}
+
+function recordCompileFeedbackInternal(report: ProjectScanReport, topArea?: string): void {
+  learnedState.stats.compile_scans += 1;
+  const total = report.errors.length + report.unresolved.length;
+  const scope = topArea || 'workspace';
+  if (total === 0) {
+    learnedState.stats.compile_clean_runs += 1;
+    if (report.scannedFiles > 0) {
+      upsertLearnedHint(
+        `compile:${scope}`,
+        scope,
+        `Verify changes across ${scope} with Compile diagnostics (${report.scannedFiles} files clean).`,
+        'compile_scan',
+        true,
+      );
+      return;
+    }
+  } else {
+    learnedState.stats.compile_issues_seen += total;
+    upsertLearnedHint(
+      `compile:${scope}`,
+      scope,
+      `Check ${scope} imports, syntax delimiters, and unresolved module declarations before editing.`,
+      'compile_scan',
+      false,
+    );
+    return;
+  }
+  saveLearnedState(learnedState);
+}
+
+function recordDiffDecisionInternal(decision: DiffFeedbackDecision, scope: string): SelfLearningSummary {
+  const area = scope.trim() || 'workspace';
+  if (decision === 'accepted') {
+    learnedState.stats.diffs_accepted += 1;
+    upsertLearnedHint(
+      `diff:${area}`,
+      area,
+      `Small scoped edits in ${area} verified with Diff Review passed review cleanly.`,
+      'diff_accept',
+      true,
+    );
+  } else if (decision === 'rejected') {
+    learnedState.stats.diffs_rejected += 1;
+    upsertLearnedHint(
+      `diff:${area}`,
+      area,
+      `Prefer plan-first confirmation before staging multi-line edits in ${area}.`,
+      'diff_reject',
+      false,
+    );
+  } else {
+    learnedState.stats.diff_rollbacks += 1;
+    upsertLearnedHint(
+      `diff:${area}`,
+      area,
+      `Run Compile diagnostics immediately after edits in ${area} because prior changes were rolled back.`,
+      'diff_rollback',
+      false,
+    );
+  }
+  return getLearnedSummary();
+}
+
+function recordBaselineRegressionInternal(metricName: string, detailNote: string): SelfLearningSummary {
+  learnedState.stats.baseline_regressions += 1;
+  const cleanMetric = cleanLearnedField(metricName, 40) || 'runtime';
+  upsertLearnedHint(
+    `baseline:${cleanMetric}`,
+    'baseline',
+    `Watch ${cleanMetric}: ${cleanLearnedField(detailNote, 140)}`,
+    'baseline_regression',
+    false,
+  );
+  return getLearnedSummary();
+}
+
+function formatSelfLearningStatus(locale: ReplyLocale): string {
+  const s = getLearnedSummary();
+  const topHints = learnedState.ranked_hints
+    .filter((h) => !h.quarantined)
+    .sort((a, b) => b.score - a.score || b.successes - a.successes)
+    .slice(0, 2)
+    .map((h) => h.hint);
+  const hintLine = topHints.length > 0 ? topHints.join(' ') : null;
+
+  if (locale === 'hindi') {
+    const out = [
+      'सेल्फ़-लर्निंग और सुधार लूप (बेस मॉडल वेट्स पूरी तरह फ़्रीज़/रीड-ओनली हैं — बाइनरी वेट्स में कोई बदलाव नहीं होता):',
+      `- इरादा और टाइपो स्मृति: \`chack -> check\`, \`cane -> can\` जैसे सुधारे गए पैटर्न और अस्वीकृत इरादे लोकल ROM कैश (\`learned_patterns.json\`) में सीमित आकार में सहेजे जाते हैं (सक्रिय नियम: ${s.active_typo_rules}, अस्वीकृति गार्ड: ${s.active_rejected_guards})।`,
+      `- परिणाम व समीक्षा फ़ीडबैक: Compile स्कैन (${s.compile_scans} स्कैन), Diff Review निर्णय (${s.diffs_accepted} स्वीकृत, ${s.diffs_rejected} रद्द/अस्वीकृत, ${s.diff_rollbacks} रोलबैक) और बेसलाइन रिग्रेशन (${s.baseline_regressions}) रैंक्ड नियम-संकेत अपडेट करते हैं (सक्रिय संकेत: ${s.active_hints})।`,
+      `- सत्यापन और क्वारंटीन गेट: हर सीखा हुआ पैटर्न सीमा व अखंडता जाँच से गुजरता है; बार-बार विफल होने वाले नियम लूप करने के बजाय अपने-आप डिमोट या क्वारंटीन (${s.quarantined_items}) कर दिए जाते हैं।`,
+    ];
+    if (hintLine) out.push(`- शीर्ष सक्रिय संकेत: ${hintLine}`);
+    return out.join('\n');
+  }
+  if (locale === 'hinglish') {
+    const out = [
+      'Self-learning aur improvement loop (quantized base weights strictly frozen/read-only hain — binary model files kabhi mutate nahi hoti):',
+      `- Intent aur typo memory: confirmed fixes jaise \`chack -> check\`, \`cane -> can\`, aur rejected false-positive intents bounded local ROM cache (\`learned_patterns.json\`) mein save hote hain (active typo rules: ${s.active_typo_rules}, rejected-intent guards: ${s.active_rejected_guards}).`,
+      `- Outcome aur review feedback: Compile scan results (${s.compile_scans} runs), Diff Review decisions (${s.diffs_accepted} accepted, ${s.diffs_rejected} rejected, ${s.diff_rollbacks} rolled back), aur baseline regressions (${s.baseline_regressions}) local routing/rulebook hints ko rank karte hain (active hints: ${s.active_hints}).`,
+      `- Provenance aur quarantine gate: har learned note integrity/bounds check pass karta hai; baar-baar fail hone wale patterns loop karne ke bajay demote ya quarantine (${s.quarantined_items}) ho jaate hain.`,
+    ];
+    if (hintLine) out.push(`- Top ranked hint: ${hintLine}`);
+    return out.join('\n');
+  }
+  const out = [
+    'Self-Learning & Improvement Loop (quantized base model weights stay strictly frozen and read-only — binary weights are never modified):',
+    `- Intent & Typo Memory: Confirmed corrections (such as \`chack -> check\`, \`cane -> can\`) and rejected false-positive intents are stored in bounded local ROM cache (\`learned_patterns.json\`; ${s.active_typo_rules} active typo rule${s.active_typo_rules === 1 ? '' : 's'}, ${s.active_rejected_guards} rejected-intent guard${s.active_rejected_guards === 1 ? '' : 's'}).`,
+    `- Outcome & Review Feedback: Compile diagnostics (${s.compile_scans} scan${s.compile_scans === 1 ? '' : 's'}), Diff Review accept/reject/rollback decisions (${s.diffs_accepted} accepted, ${s.diffs_rejected} rejected, ${s.diff_rollbacks} rolled back), and baseline regressions (${s.baseline_regressions}) update ranked local routing and rulebook hints (${s.active_hints} active hint${s.active_hints === 1 ? '' : 's'}).`,
+    `- Provenance & Quarantine Gate: Stored hints and patterns pass local integrity and size checks, and patterns with repeated failures are automatically demoted or quarantined (${s.quarantined_items}) instead of looping.`,
+  ];
+  if (hintLine) out.push(`- Top active hint: ${hintLine}`);
+  return out.join('\n');
+}
 
 function normalizeKey(input: string): string {
   let s = input.trim().replaceAll('\\', '/');
@@ -420,6 +2086,7 @@ function handleWorkspaceAction(action: Record<string, unknown>): unknown {
       }
       delete changes[path];
       savePersistedState(persisted);
+      recordDiffDecisionInternal('rolled_back', ws.id);
       return { ...buildDiffReply(), snapshot: getSnapshot() };
     }
 
@@ -855,19 +2522,8 @@ function findMentionedFileRole(lower: string): { sample: string; info: FileWorkf
   return null;
 }
 
-function isCreateIntentPrompt(lower: string): boolean {
-  if (
-    /\b(create file|create a file|create new|create a |create an |new file|new txt|new text file|add file|add a file|add new file|add a new file|make file|make a file|make a new|make a txt|make txt|make new |scaffold |generate file)\b/i.test(
-      lower,
-    ) ||
-    lower.startsWith('create ')
-  ) {
-    return true;
-  }
-  return (
-    /\b(create|make|generate|scaffold|touch)\b/i.test(lower) &&
-    /\b(file|txt|text|markdown|md|rust|json|toml|yaml|yml|xml|css|notes?)\b/i.test(lower)
-  );
+function isCreateIntentPrompt(prompt: string, hasFileTarget = false): boolean {
+  return isStrictCreatePrompt(prompt, hasFileTarget);
 }
 
 function inferDefaultFilename(lower: string): string {
@@ -1074,6 +2730,7 @@ async function handleChatMessage(
   const prefix = `local_paths/workspaces/${ws.id}/`;
   const relActive = activeFilePath ? stripWorkspacePrefix(activeFilePath) : null;
   const workspaceKeys = Object.keys(files).sort();
+  const effectivePrompt = applyLearnedTypos(trimmed);
 
   const resolveSafeRel = (token: string): string | null => {
     const cleaned = token.replace(/^[`"'(\[<]+|[`"')\]>,;!?]+$/g, '').replace(/\.+$/, '').replaceAll('\\', '/');
@@ -1144,9 +2801,11 @@ async function handleChatMessage(
         affected.push(item.filePath);
       }
     }
+    const topArea = affected[0]?.split('/')[0];
+    recordCompileFeedbackInternal(report, topArea);
     return {
       ok: true,
-      reply: formatCompileDiagnosticsReply({ prompt: trimmed, report }),
+      reply: formatCompileDiagnosticsReply({ prompt: effectivePrompt, report }),
       affectedFiles: affected,
       hasDiff: false,
     };
@@ -1171,15 +2830,28 @@ async function handleChatMessage(
     for (const f of [...index.markers.map((m) => m.filePath), ...graph.entrypoints, ...visibleKeys]) {
       if (f && !affected.includes(f) && affected.length < 12) affected.push(f);
     }
+    const docsNote = matchWebWorkflowsNote(trimmed);
+    const baseReply = formatAdvisorReply({ prompt: trimmed, report, mode });
     return {
       ok: true,
-      reply: formatAdvisorReply({ prompt: trimmed, report, mode }),
+      reply: docsNote ? `${baseReply}\n\n${docsNote}` : baseReply,
       affectedFiles: affected,
       hasDiff: false,
     };
   };
 
   const runWorkspaceDeepExplain = () => {
+    if (isCodeLogicQuery(trimmed) || isNamedWorkflowQuery(trimmed)) {
+      const learnedReply = matchLearnedWorkflowsReply(trimmed, locale);
+      if (learnedReply) {
+        return {
+          ok: true,
+          reply: learnedReply,
+          affectedFiles: [],
+          hasDiff: false,
+        };
+      }
+    }
     const visibleKeys = workspaceKeys.filter(
       (rel) => checkPathAllowed(`${prefix}${rel}`) && !isBlockedIntentPath(rel, ws.id),
     );
@@ -1197,15 +2869,42 @@ async function handleChatMessage(
     for (const f of [...graph.entrypoints, ...graph.packages.map((p) => p.manifestPath), ...visibleKeys]) {
       if (f && !affected.includes(f) && affected.length < 12) affected.push(f);
     }
+    const docsNote = matchWebWorkflowsNote(trimmed);
+    const baseReply = formatDeepExplainReply({ prompt: trimmed, graph, index });
     return {
       ok: true,
-      reply: formatDeepExplainReply({ prompt: trimmed, graph, index }),
+      reply: docsNote ? `${baseReply}\n\n${docsNote}` : baseReply,
       affectedFiles: affected,
       hasDiff: false,
     };
   };
 
   const runClassifiedWorkbenchAction = (kind: WorkbenchIntentKind) => {
+    if (kind === 'self_audit') {
+      return {
+        ok: true,
+        reply: formatSelfLearningStatus(locale),
+        affectedFiles: [],
+        hasDiff: false,
+      };
+    }
+    if (kind === 'tech_advice') {
+      const visibleKeys = workspaceKeys.filter(
+        (rel) => checkPathAllowed(`${prefix}${rel}`) && !isBlockedIntentPath(rel, ws.id),
+      );
+      const docsNote = matchWebWorkflowsNote(effectivePrompt);
+      return {
+        ok: true,
+        reply: answerTechAdviceQuestion({
+          prompt: effectivePrompt,
+          workspaceName: ws.name || ws.id,
+          filePaths: visibleKeys,
+          learnedDocsNote: docsNote,
+        }),
+        affectedFiles: [],
+        hasDiff: false,
+      };
+    }
     if (kind === 'deep_explain') return runWorkspaceDeepExplain();
     if (kind === 'idea_brainstorm') return runWorkspaceAdvisor('brainstorm');
     if (kind === 'improve_project') return runWorkspaceAdvisor('improve');
@@ -1214,8 +2913,16 @@ async function handleChatMessage(
     return runWorkspaceProjectCheck();
   };
 
-  const slashIntent = classifyWorkbenchPrompt(trimmed);
-  if (trimmed.startsWith('/') && slashIntent) {
+  if (isSelfAuditPrompt(effectivePrompt)) {
+    return runClassifiedWorkbenchAction('self_audit');
+  }
+
+  if (isTechAdvicePrompt(effectivePrompt)) {
+    return runClassifiedWorkbenchAction('tech_advice');
+  }
+
+  const slashIntent = classifyWorkbenchPrompt(effectivePrompt);
+  if (effectivePrompt.startsWith('/') && slashIntent) {
     return runClassifiedWorkbenchAction(slashIntent);
   }
 
@@ -1336,7 +3043,8 @@ async function handleChatMessage(
     };
   }
 
-  if (isBasicConversationalPrompt(trimmed, pathCandidates.length > 0)) {
+  const lowerEff = effectivePrompt.toLowerCase();
+  if (isBasicConversationalPrompt(effectivePrompt, pathCandidates.length > 0)) {
     const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
     const visibleMap: Record<string, string> = {};
     for (const rel of visibleKeys) {
@@ -1344,7 +3052,7 @@ async function handleChatMessage(
     }
     const activeRole = relActive ? describeFileRole(relActive) : null;
     const chatRes = buildBasicOrProjectChatReply({
-      prompt: trimmed,
+      prompt: effectivePrompt,
       workspaceName: ws.name || ws.id,
       filePaths: visibleKeys,
       activeFilePath: relActive,
@@ -1359,54 +3067,98 @@ async function handleChatMessage(
     };
   }
 
-  const classifiedIntent = classifyWorkbenchPrompt(trimmed, { hasFileTarget: pathCandidates.length > 0 });
+  // Explicit imperative file creation & repo scaffolding run BEFORE learned-workflow / deep-explain lookup,
+  // while Question-First Guard strictly blocks how-to/advice questions from mutating workspace files.
+  if (!isQuestionOrHowtoPrompt(effectivePrompt)) {
+    if (
+      effectivePrompt !== '/create' &&
+      !effectivePrompt.startsWith('/create ') &&
+      pathCandidates.length === 0 &&
+      isRepoScaffoldCreatePrompt(effectivePrompt)
+    ) {
+      return scaffoldFilesFromLearnedRepo(effectivePrompt, ws.id, prefix, files, changes, persisted);
+    }
+    if (
+      effectivePrompt === '/create' ||
+      effectivePrompt.startsWith('/create ') ||
+      isCreateIntentPrompt(effectivePrompt, pathCandidates.length > 0)
+    ) {
+      let target: string | null = null;
+      let isAutoDefault = false;
+
+      if (trimmed === '/create') {
+        isAutoDefault = true;
+        target = pickAvailableDefaultName('notes.txt', files);
+      } else if (trimmed.startsWith('/create ')) {
+        const rawArg = trimmed.slice('/create '.length).trim().split(/\s+/)[0] ?? '';
+        target = rawArg ? resolveSafeRel(rawArg) : pickAvailableDefaultName('notes.txt', files);
+      } else if (pathCandidates.length > 0) {
+        target = pathCandidates[0];
+      } else {
+        isAutoDefault = true;
+        const defaultName = inferDefaultFilename(lowerEff);
+        const explicitDir = extractExplicitCreateFolder(trimmed);
+        const candidate = explicitDir ? `${explicitDir}/${defaultName}` : defaultName;
+        const safe = resolveSafeRel(candidate);
+        if (!safe) {
+          return { ok: false, reply: 'That path is restricted and cannot be accessed.', affectedFiles: [], hasDiff: false };
+        }
+        target = pickAvailableDefaultName(safe, files);
+      }
+
+      if (!target || isBlockedIntentPath(target, ws.id)) {
+        return { ok: false, reply: 'That path is restricted and cannot be accessed.', affectedFiles: [], hasDiff: false };
+      }
+      if (!isAutoDefault && target in files) {
+        return { ok: false, reply: `${target} already exists. Ask to edit it instead.`, affectedFiles: [target], hasDiff: false };
+      }
+
+      const content = synthesizeContentForExtension(target, trimmed);
+      files[target] = content;
+      const fullPath = `${prefix}${target}`;
+      changes[fullPath] = ['', content];
+      savePersistedState(persisted);
+      const added = content.replace(/\r\n/g, '\n').trimEnd().split('\n').length;
+      const role = describeFileRole(target);
+      return {
+        ok: true,
+        reply: `Created ${target} (${role.roleLabel}, +${added} line${added === 1 ? '' : 's'}).`,
+        affectedFiles: [target],
+        hasDiff: true,
+      };
+    }
+  }
+
+  const classifiedIntent = classifyWorkbenchPrompt(effectivePrompt, { hasFileTarget: pathCandidates.length > 0 });
   if (classifiedIntent) {
     return runClassifiedWorkbenchAction(classifiedIntent);
   }
 
-  if (trimmed === '/create' || trimmed.startsWith('/create ') || isCreateIntentPrompt(lower)) {
-    let target: string | null = null;
-    let isAutoDefault = false;
-
-    if (trimmed === '/create') {
-      isAutoDefault = true;
-      target = pickAvailableDefaultName('notes.txt', files);
-    } else if (trimmed.startsWith('/create ')) {
-      const rawArg = trimmed.slice('/create '.length).trim().split(/\s+/)[0] ?? '';
-      target = rawArg ? resolveSafeRel(rawArg) : pickAvailableDefaultName('notes.txt', files);
-    } else if (pathCandidates.length > 0) {
-      target = pathCandidates[0];
-    } else {
-      isAutoDefault = true;
-      const defaultName = inferDefaultFilename(lower);
-      const explicitDir = extractExplicitCreateFolder(trimmed);
-      const candidate = explicitDir ? `${explicitDir}/${defaultName}` : defaultName;
-      const safe = resolveSafeRel(candidate);
-      if (!safe) {
-        return { ok: false, reply: 'That path is restricted and cannot be accessed.', affectedFiles: [], hasDiff: false };
-      }
-      target = pickAvailableDefaultName(safe, files);
+  // Question-First Guard: conceptual / how-to / advice questions MUST answer cleanly
+  // without triggering CreateFile or mutating workspace files.
+  if (isQuestionOrHowtoPrompt(effectivePrompt)) {
+    const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
+    const visibleMap: Record<string, string> = {};
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
     }
-
-    if (!target || isBlockedIntentPath(target, ws.id)) {
-      return { ok: false, reply: 'That path is restricted and cannot be accessed.', affectedFiles: [], hasDiff: false };
-    }
-    if (!isAutoDefault && target in files) {
-      return { ok: false, reply: `${target} already exists. Ask to edit it instead.`, affectedFiles: [target], hasDiff: false };
-    }
-
-    const content = synthesizeContentForExtension(target, trimmed);
-    files[target] = content;
-    const fullPath = `${prefix}${target}`;
-    changes[fullPath] = ['', content];
-    savePersistedState(persisted);
-    const added = content.replace(/\r\n/g, '\n').trimEnd().split('\n').length;
-    const role = describeFileRole(target);
+    const activeRole = relActive ? describeFileRole(relActive) : null;
+    const learnedWorkflowReply = matchLearnedWorkflowsReply(effectivePrompt, locale);
+    const chatRes = buildBasicOrProjectChatReply({
+      prompt: effectivePrompt,
+      workspaceName: ws.name || ws.id,
+      filePaths: visibleKeys,
+      activeFilePath: relActive,
+      activeFileRole: activeRole?.roleLabel ?? null,
+      learnedWorkflowReply,
+      filesMap: visibleMap,
+    });
+    const docsNote = learnedWorkflowReply ? null : matchWebWorkflowsNote(effectivePrompt);
     return {
       ok: true,
-      reply: `Created ${target} (${role.roleLabel}, +${added} line${added === 1 ? '' : 's'}).`,
-      affectedFiles: [target],
-      hasDiff: true,
+      reply: docsNote ? `${chatRes.reply}\n\n${docsNote}` : chatRes.reply,
+      affectedFiles: chatRes.affectedFiles,
+      hasDiff: false,
     };
   }
 
@@ -1554,6 +3306,7 @@ async function handleChatMessage(
     return runClassifiedWorkbenchAction(fallbackIntent);
   }
 
+  const learnedWorkflowReply = matchLearnedWorkflowsReply(trimmed, locale);
   const chatReply = buildBasicOrProjectChatReply({
     prompt: trimmed,
     workspaceName: ws.name || ws.id,
@@ -1562,6 +3315,7 @@ async function handleChatMessage(
     activeFileRole: activeRole?.roleLabel ?? null,
     activeFileDetail,
     mentionedFileDetail,
+    learnedWorkflowReply,
     filesMap: visibleMap,
   });
 
@@ -1581,6 +3335,7 @@ function resolveBatchReview(revision: number, apply: boolean, dirtyPaths: string
   const batch = pendingBatch;
   pendingBatch = null;
   if (!apply) {
+    recordDiffDecisionInternal('rejected', wsId);
     return 'cancelled';
   }
   if (engineState !== 'RUNNING' || persisted.max_ram_mb < MODEL_RAM_MB) {
@@ -1605,6 +3360,7 @@ function resolveBatchReview(revision: number, apply: boolean, dirtyPaths: string
     }
   }
   savePersistedState(persisted);
+  recordDiffDecisionInternal('accepted', wsId);
   return 'applied';
 }
 
@@ -1774,7 +3530,10 @@ async function scanProjectDiagnosticsInBrowser(useLocalFolder: boolean): Promise
         // Ignore unreadable browser file entry
       }
     }
-    return scanInMemoryProjectFiles(filesMap);
+    const report = scanInMemoryProjectFiles(filesMap);
+    const topArea = report.errors[0]?.filePath.split('/')[0] ?? report.unresolved[0]?.filePath.split('/')[0];
+    recordCompileFeedbackInternal(report, topArea);
+    return report;
   }
 
   const wsFiles = activeFiles();
@@ -1785,7 +3544,10 @@ async function scanProjectDiagnosticsInBrowser(useLocalFolder: boolean): Promise
       filesMap[rel] = content;
     }
   }
-  return scanInMemoryProjectFiles(filesMap);
+  const report = scanInMemoryProjectFiles(filesMap);
+  const topArea = report.errors[0]?.filePath.split('/')[0] ?? report.unresolved[0]?.filePath.split('/')[0];
+  recordCompileFeedbackInternal(report, topArea);
+  return report;
 }
 
 export async function invokeWebHost<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -1871,6 +3633,73 @@ export async function invokeWebHost<T>(command: string, args: Record<string, unk
 
     case 'scan_project_diagnostics':
       return (await scanProjectDiagnosticsInBrowser(Boolean(args.useLocalFolder))) as T;
+
+    case 'self_learning_status': {
+      const locale = detectReplyLocale(String(args.prompt ?? 'self learning status'));
+      return {
+        summary: getLearnedSummary(),
+        message: formatSelfLearningStatus(locale),
+      } as T;
+    }
+
+    case 'record_typo_correction':
+      return recordTypoCorrectionInternal(
+        String(args.typo ?? ''),
+        String(args.canonical ?? ''),
+        Boolean(args.confirmed ?? true),
+      ) as T;
+
+    case 'record_rejected_intent':
+      return recordRejectedIntentInternal(
+        String(args.promptPattern ?? ''),
+        String(args.wrongIntent ?? ''),
+        String(args.preferredIntent ?? ''),
+      ) as T;
+
+    case 'record_diff_decision':
+      return recordDiffDecisionInternal(
+        (String(args.decision ?? 'rejected') as DiffFeedbackDecision),
+        String(args.scope ?? activeWorkspace().id),
+      ) as T;
+
+    case 'record_baseline_regression':
+      return recordBaselineRegressionInternal(
+        String(args.metricName ?? 'runtime'),
+        String(args.detailNote ?? ''),
+      ) as T;
+
+    case 'get_training_internet_enabled':
+      return loadTrainingInternetEnabled() as T;
+
+    case 'set_training_internet_enabled':
+      return saveTrainingInternetEnabled(Boolean(args.enabled)) as T;
+
+    case 'list_web_workflows':
+      return loadWebWorkflowEntries() as T;
+
+    case 'learn_web_workflow':
+      return (await learnWebWorkflowInBrowser(
+        String(args.url ?? ''),
+        args.excerpt ? String(args.excerpt) : undefined,
+      )) as T;
+
+    case 'reindex_web_workflow':
+      return (await learnWebWorkflowInBrowser(String(args.url ?? ''))) as T;
+
+    case 'remove_web_workflow':
+      return removeWebWorkflowInBrowser(String(args.url ?? '')) as T;
+
+    case 'research_web_topic':
+      return (await researchTopicInBrowser(
+        String(args.query ?? ''),
+        args.notes ? String(args.notes) : undefined,
+      )) as T;
+
+    case 'learn_repo_snippets':
+      return learnRepoSnippetsInBrowser(
+        String(args.url ?? ''),
+        Array.isArray(args.snippets) ? (args.snippets as RepoFileSnippet[]) : [],
+      ) as T;
 
     default:
       throw new Error(`Unsupported command: ${command}`);

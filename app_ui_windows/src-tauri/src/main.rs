@@ -28,6 +28,14 @@ fn main() {
             bridge::scan_project_diagnostics,
             bridge::get_batch_review,
             bridge::resolve_batch_review,
+            bridge::get_training_internet_enabled,
+            bridge::set_training_internet_enabled,
+            bridge::list_web_workflows,
+            bridge::learn_web_workflow,
+            bridge::reindex_web_workflow,
+            bridge::remove_web_workflow,
+            bridge::research_web_topic,
+            bridge::learn_repo_snippets,
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {

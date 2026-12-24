@@ -536,30 +536,30 @@ pub fn format_conversational_reply_with_workspace(
 
         (ReplyLocale::HindiDevanagari, ConversationalKind::General) => match (ws_label, file_short, role_label) {
             (_, Some(name), Some(role)) => format!(
-                "अभी {name} ({role}) खुला है। आप इस फ़ाइल के बारे में पूछ सकते हैं, बदलाव बता सकते हैं, या कोई कोडिंग प्रश्न पूछ सकते हैं।"
+                "{name} ({role}) खुला है। कृपया बताएँ कि आप इस फ़ाइल में क्या बदलना, जाँचना, या समझना चाहते हैं।"
             ),
-            (Some(ws), None, _) => format!(
-                "सक्रिय कार्यक्षेत्र {ws} खुला है। आप प्रोजेक्ट का उद्देश्य, फ़ाइलें, कंपाइल जाँच, या कोई कोडिंग प्रश्न पूछ सकते हैं।"
-            ),
-            _ => "कृपया थोड़ा स्पष्ट बताएँ कि आप क्या करना चाहते हैं—आप कोई कोडिंग प्रश्न पूछ सकते हैं या काम करने के लिए कोई फ़ोल्डर खोल सकते हैं।".to_owned(),
+            (Some(_), None, _) => {
+                "कृपया थोड़ा स्पष्ट बताएँ कि आप क्या बनाना, समझना, या ठीक करना चाहते हैं ताकि मैं सीधा उत्तर या योजना दे सकूँ।".to_owned()
+            }
+            _ => "कृपया थोड़ा स्पष्ट बताएँ कि आप क्या करना चाहते हैं—मैं सीधा तकनीकी उत्तर या व्यावहारिक कदम दे सकता हूँ।".to_owned(),
         },
         (ReplyLocale::Hinglish, ConversationalKind::General) => match (ws_label, file_short, role_label) {
             (_, Some(name), Some(role)) => format!(
-                "Abhi {name} ({role}) khula hai. Aap is file ke baare mein poochh sakte hain, edit bata sakte hain, ya koi coding sawal poochh sakte hain."
+                "{name} ({role}) open hai. Bataiye is file mein kya samajhna, check karna, ya change karna hai."
             ),
-            (Some(ws), None, _) => format!(
-                "Active workspace {ws} open hai. Aap is project ka kaam, files, compile scan, ya koi coding sawal poochh sakte hain."
-            ),
-            _ => "Thoda clear batayein kya karna hai—aap koi coding sawal poochh sakte hain ya folder kholkar project check kara sakte hain.".to_owned(),
+            (Some(_), None, _) => {
+                "Thoda clear batayein aap kya banana, samajhna, ya fix karna chahte hain—main seedha practical answer ya steps de dunga.".to_owned()
+            }
+            _ => "Thoda clear batayein kya karna hai—main seedha technical answer ya practical steps de sakta hoon.".to_owned(),
         },
         (ReplyLocale::English, ConversationalKind::General) => match (ws_label, file_short, role_label) {
             (_, Some(name), Some(role)) => format!(
-                "I have {name} ({role}) open. You can ask about this file, request a change, or ask a general coding question."
+                "{name} ({role}) is open. Tell me what you want to explain, check, or change in this file."
             ),
-            (Some(ws), None, _) => format!(
-                "Workspace {ws} is active. You can ask what this project does, check a specific file, run a compile scan, or ask a coding question."
-            ),
-            _ => "Could you share a bit more detail? You can ask a coding question or open a project folder so I can inspect it.".to_owned(),
+            (Some(_), None, _) => {
+                "Share a bit more detail on what you want to build, understand, or fix, and I will give you a direct answer or step-by-step plan.".to_owned()
+            }
+            _ => "Share a bit more detail on what you want to build, understand, or fix, and I will give you a direct answer or step-by-step plan.".to_owned(),
         },
     }
 }

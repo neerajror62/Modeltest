@@ -12,6 +12,7 @@ pub enum UserIntent {
     ReadFile(String),
     SearchCode(String),
     CreateFile { path: String, goal: String },
+    CreateFromLearnedRepo { query: String },
     EditSingleFile { path: String, instruction: String },
     EditBatch { goal: String },
     CheckSummary,
@@ -21,6 +22,7 @@ pub enum UserIntent {
     IdeaBrainstorm,
     DeepExplain,
     SelfAudit,
+    TechAdvice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +344,45 @@ pub fn is_question_or_howto_prompt(trimmed: &str, lower: &str) -> bool {
         || hindi_markers.iter().any(|h| trimmed.contains(h))
 }
 
+/// Matches language/stack/architecture recommendation and comparison prompts
+/// so they never fall back to generic clarification text.
+pub fn is_tech_advice_request(trimmed: &str, lower: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let phrases = [
+        "konsi language",
+        "kaunsi language",
+        "kaun si language",
+        "kon si language",
+        "which language",
+        "best language",
+        "what language",
+        "which stack",
+        "best stack",
+        "tech stack",
+        "architecture choice",
+        "which framework",
+        "best framework",
+        "recommend",
+        "compare ",
+        "comparison",
+        "trade-off",
+        "tradeoff",
+        "कौनसी भाषा",
+        "कौन सी भाषा",
+        "बेहतर भाषा",
+    ];
+    if phrases.iter().any(|p| lower.contains(p) || trimmed.contains(p)) {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| matches!(*w, "vs" | "versus" | "stack" | "compare"))
+}
+
 fn is_self_audit_request(trimmed: &str, lower: &str) -> bool {
     if is_quoted_or_word_literal_search(trimmed, lower) {
         return false;
@@ -561,26 +602,119 @@ fn is_quoted_or_word_literal_search(trimmed: &str, lower: &str) -> bool {
     false
 }
 
-fn is_deep_explain_request(trimmed: &str, lower: &str) -> bool {
-    if is_create_request(lower) || is_quoted_or_word_literal_search(trimmed, lower) {
+pub fn is_repo_scaffold_create_request(trimmed: &str, lower: &str) -> bool {
+    if trimmed.is_empty() || lower.starts_with('/') {
         return false;
     }
-    [
-        "deep explain",
-        "deep dive",
-        "architecture",
-        "repo graph",
-        "knowledge graph",
-        "symbol index",
-        "codebase breakdown",
-        "dependency graph",
-        "project breakdown",
-        "detailed architecture",
-        "detail mein samjhao",
-        "project ko detail mein",
+    if is_question_or_howto_prompt(trimmed, lower) {
+        return false;
+    }
+    if [
+        "create same ",
+        "create files from ",
+        "create file from ",
+        "copy files from ",
+        "copy same ",
+        "scaffold from ",
+        "scaffold ",
+        "jaisi file",
+        "jaisi files",
+        "ki file banao",
+        "ki files banao",
+        "ka file banao",
+        "ke files banao",
+        "same file banao",
+        "same files banao",
     ]
     .iter()
-    .any(|p| contains_word_phrase(lower, p))
+    .any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    let has_create_verb = ["create", "make", "generate", "scaffold", "banao"]
+        .iter()
+        .any(|v| contains_word_phrase(lower, v));
+    let has_file_word = ["file", "files", "code", "project"]
+        .iter()
+        .any(|w| contains_word_phrase(lower, w));
+    let has_here_or_same = contains_word_phrase(lower, "same")
+        || contains_word_phrase(lower, "here")
+        || contains_word_phrase(lower, "yahan")
+        || contains_word_phrase(lower, "yaha");
+    has_create_verb && has_file_word && has_here_or_same
+}
+
+pub fn is_named_workflow_query(trimmed: &str, lower: &str) -> bool {
+    if trimmed.is_empty() || lower.starts_with('/') {
+        return false;
+    }
+    if is_strict_create_request(trimmed, lower, &[]) || is_repo_scaffold_create_request(trimmed, lower) {
+        return false;
+    }
+    if lower.contains("tell me about yourself")
+        || lower.contains("tell me about this project")
+        || lower.contains("tell me about this folder")
+    {
+        return false;
+    }
+    if crate::web_workflow_trainer::is_code_logic_query(trimmed, lower) {
+        return true;
+    }
+    let has_phrase = [
+        "tell me about ",
+        "ke baare mein",
+        "ke baare me",
+        "ke bare mein",
+        "ke bare me",
+        "ka workflow",
+        "ke workflow",
+        "ki workflow",
+        "workflow samjhao",
+        "workflow batao",
+        "workflow batayein",
+        "ko samjhao",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || ["के बारे में बताओ", "का वर्कफ़्लो", "का वर्कफ्लो", "को समझाओ"]
+            .iter()
+            .any(|p| trimmed.contains(p));
+    if has_phrase {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("explain ") {
+        let target = rest.trim();
+        if target.len() >= 3 && !matches!(target, "this" | "it" | "this file" | "this project") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_deep_explain_request(trimmed: &str, lower: &str) -> bool {
+    if is_create_request(lower)
+        || is_repo_scaffold_create_request(trimmed, lower)
+        || is_quoted_or_word_literal_search(trimmed, lower)
+    {
+        return false;
+    }
+    is_named_workflow_query(trimmed, lower)
+        || [
+            "deep explain",
+            "deep dive",
+            "architecture",
+            "repo graph",
+            "knowledge graph",
+            "symbol index",
+            "codebase breakdown",
+            "dependency graph",
+            "project breakdown",
+            "detailed architecture",
+            "detail mein samjhao",
+            "project ko detail mein",
+        ]
+        .iter()
+        .any(|p| contains_word_phrase(lower, p))
         || [
             "विस्तार से समझाओ",
             "आर्किटेक्चर",
@@ -1518,6 +1652,43 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
         return Ok(UserIntent::SelfAudit);
     }
 
+    if is_tech_advice_request(trimmed, &lower) {
+        return Ok(UserIntent::TechAdvice);
+    }
+
+    // Explicit imperative file actions run BEFORE learned-workflow / deep-explain lookup,
+    // while Question-First Guard strictly blocks how-to/advice questions from mutating files.
+    if !is_question_or_howto_prompt(trimmed, &lower) {
+        if is_repo_scaffold_create_request(trimmed, &lower) && validated_paths.is_empty() {
+            return Ok(UserIntent::CreateFromLearnedRepo {
+                query: trimmed.to_owned(),
+            });
+        }
+        if is_create_request_with_paths(trimmed, &lower, &validated_paths) {
+            if let Some(rel) = validated_paths.first() {
+                return Ok(UserIntent::CreateFile {
+                    path: rel.clone(),
+                    goal: trimmed.to_owned(),
+                });
+            }
+            let rel = infer_default_create_target(trimmed, ctx)?;
+            return Ok(UserIntent::CreateFile {
+                path: rel,
+                goal: trimmed.to_owned(),
+            });
+        }
+        if !validated_paths.is_empty() && is_single_edit_request(&lower) {
+            let is_delete_or_edit = !is_check_summary_request(trimmed, &lower, &validated_paths)
+                && !is_compile_diagnostics_request(trimmed, &lower, &validated_paths);
+            if is_delete_or_edit {
+                return Ok(UserIntent::EditSingleFile {
+                    path: validated_paths[0].clone(),
+                    instruction: trimmed.to_owned(),
+                });
+            }
+        }
+    }
+
     if is_deep_explain_request(trimmed, &lower) {
         return Ok(UserIntent::DeepExplain);
     }
@@ -1552,20 +1723,6 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
             }
         }
         return Ok(UserIntent::AnswerOnly);
-    }
-
-    if is_create_request_with_paths(trimmed, &lower, &validated_paths) {
-        if let Some(rel) = validated_paths.first() {
-            return Ok(UserIntent::CreateFile {
-                path: rel.clone(),
-                goal: trimmed.to_owned(),
-            });
-        }
-        let rel = infer_default_create_target(trimmed, ctx)?;
-        return Ok(UserIntent::CreateFile {
-            path: rel,
-            goal: trimmed.to_owned(),
-        });
     }
 
     if is_batch_request(&lower, &validated_paths) {

@@ -17,6 +17,7 @@ import { BatchReview, DiffReviewPanel } from './components/DiffReviewPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SplitPaneWorkbench } from './components/SplitPaneWorkbench';
 import {
+  answerTechAdviceQuestion,
   buildBasicOrProjectChatReply,
   buildImprovementAdvisorReport,
   buildRepoGraphFromFiles,
@@ -30,7 +31,9 @@ import {
   formatDeepExplainReply,
   formatProjectCheckSummary,
   isBasicConversationalPrompt,
+  isQuestionOrHowtoPrompt,
   isQuotedOrWordLiteralSearch,
+  isStrictCreatePrompt,
 } from './state/projectCheckIntent';
 
 export function App() {
@@ -306,10 +309,13 @@ export function App() {
                     : null;
                   const localIntent = classifyWorkbenchPrompt(prompt, { hasFileTarget });
                   const literalSearch = isQuotedOrWordLiteralSearch(prompt) && !localIntent;
+                  const questionFirst = isQuestionOrHowtoPrompt(prompt);
                   const looksLikeWorkspaceFileAction =
-                    /^\/(read|open|search|find|grep|create|edit|batch)\b/i.test(prompt.trim()) ||
-                    hasFileTarget ||
-                    /\b(create|make|new file|search|find|grep|read|open)\b/i.test(lowerPrompt);
+                    !questionFirst &&
+                    (/^\/(read|open|search|find|grep|create|edit|batch)\b/i.test(prompt.trim()) ||
+                      hasFileTarget ||
+                      isStrictCreatePrompt(prompt, hasFileTarget) ||
+                      /\b(search|find|grep|read|open)\b/i.test(lowerPrompt));
 
                   if (literalSearch) {
                     const query = extractLiteralSearchQuery(prompt);
@@ -356,11 +362,36 @@ export function App() {
 
                   if (
                     localIntent ||
+                    questionFirst ||
                     isBasicConversationalPrompt(prompt, hasFileTarget) ||
                     !looksLikeWorkspaceFileAction
                   ) {
                     if (signal.aborted) {
                       throw new DOMException('Chat was cancelled.', 'AbortError');
+                    }
+                    if (localIntent === 'self_audit') {
+                      const status = await hostBridge.getSelfLearningStatus(prompt);
+                      if (signal.aborted) {
+                        throw new DOMException('Chat was cancelled.', 'AbortError');
+                      }
+                      return {
+                        ok: true,
+                        reply: status.message,
+                        affectedFiles: [],
+                        hasDiff: false,
+                      };
+                    }
+                    if (localIntent === 'tech_advice') {
+                      return {
+                        ok: true,
+                        reply: answerTechAdviceQuestion({
+                          prompt,
+                          workspaceName: folder.name,
+                          filePaths: visibleFiles,
+                        }),
+                        affectedFiles: [],
+                        hasDiff: false,
+                      };
                     }
                     if (localIntent === 'compile_diagnostics') {
                       const report = await hostBridge.scanProjectDiagnostics(true);
@@ -528,7 +559,15 @@ export function App() {
                 if (!signal.aborted) {
                   void hostBridge.getBatchReview().then(setBatch).catch(() => undefined);
                   if (reply.hasDiff || reply.affectedFiles.length > 0) {
-                    void ui.refresh();
+                    await ui.refresh();
+                    if (!folder && reply.hasDiff && reply.affectedFiles.length > 0) {
+                      const rawTarget = reply.affectedFiles[0];
+                      const wsPrefix = `local_paths/workspaces/${snapshot.active_workspace_id}/`;
+                      const fullTarget = rawTarget.startsWith('local_paths/workspaces/')
+                        ? rawTarget
+                        : `${wsPrefix}${rawTarget.replace(/^\/+/, '')}`;
+                      void openFile(fullTarget);
+                    }
                   }
                 }
                 return reply;

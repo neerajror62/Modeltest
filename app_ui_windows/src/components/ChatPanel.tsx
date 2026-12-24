@@ -179,6 +179,12 @@ export function ChatPanel({ activeFilePath, onSend, onViewChanges, compact = fal
                       <FileDiffIcon className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
                       View Changes
                     </button>
+                    {msg.affectedFiles && msg.affectedFiles.length > 0 && (
+                      <span className="truncate text-[11px] text-zinc-400">
+                        {msg.affectedFiles.slice(0, 3).join(', ')}
+                        {msg.affectedFiles.length > 3 ? ` +${msg.affectedFiles.length - 3} more` : ''}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>

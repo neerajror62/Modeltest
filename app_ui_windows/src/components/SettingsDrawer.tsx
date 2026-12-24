@@ -5,6 +5,7 @@ import { RamGovernorPanel } from './RamGovernorPanel';
 import { RestrictedAreaPanel } from './RestrictedAreaPanel';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { PluginsPanel } from './PluginsPanel';
+import { TrainingPanel } from './TrainingPanel';
 
 export function SettingsDrawer({ open, onClose, snapshot, onUpdate, onFeedback, onSwitch }: {
   open: boolean;
@@ -67,6 +68,7 @@ export function SettingsDrawer({ open, onClose, snapshot, onUpdate, onFeedback, 
           onPromote={(id, lang) => void apply(hostBridge.promoteWorkspaceCache(id, lang, true), 'Workspace reference updated.')} />
         <PluginsPanel plugins={snapshot.plugins}
           onToggle={(id, enabled) => void apply(hostBridge.togglePlugin(id, enabled), 'Plugin updated.')} />
+        <TrainingPanel onFeedback={onFeedback} />
       </div>
     </dialog>
   );

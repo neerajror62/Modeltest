@@ -14,7 +14,10 @@ use crate::hindi_locale::{
     normalize_for_intent_routing, ConversationalKind, ReplyLocale,
 };
 use crate::improvement_advisor::{build_advisor_report, format_advisor_reply, AdvisorMode};
-use crate::intent_router::{parse_user_intent, IntentContext, UserIntent};
+use crate::intent_router::{
+    is_question_or_howto_prompt, is_tech_advice_request, parse_user_intent, IntentContext,
+    UserIntent,
+};
 use crate::lang_rulebook::{describe_file_role, language_for_file};
 use crate::language_detector::{compact_rules_summary, detect_language_spec, FileRole};
 use crate::path_guard::PathGuard;
@@ -22,7 +25,16 @@ use crate::plan_first_planner::{
     build_execution_plan, format_plan_preview, is_plan_only_request, strip_plan_prefix,
 };
 use crate::repo_graph::{build_repo_graph_from_memory, format_repo_graph_summary};
+use crate::self_improvement::{format_self_learning_status_with_docs, LearnedPatternsStore};
 use crate::symbol_index::build_symbol_index_from_memory;
+use crate::web_workflow_trainer::{
+    format_code_logic_explanation, format_learned_workflow_detail, format_matching_workflows_note,
+    is_code_logic_query, learn_repo_from_snippets, learn_topic_from_notes,
+    learn_workflow_from_excerpt, learn_workflow_from_url, load_training_internet_enabled,
+    remove_web_workflow, research_topic_online, set_training_internet_enabled,
+    OfflineDefaultFetcher, RepoFileSnippet, WebWorkflowActionReply, WebWorkflowStatus,
+    WebWorkflowStore,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1091,6 +1103,8 @@ fn build_scoped_conversational_reply_with_context(
         format_workflow_learn_reply(locale, workspace_files, workflow)
     } else if is_project_check_or_overview_query(trimmed) {
         format_project_summary_reply(locale, active_file, workspace_files, workflow)
+    } else if is_tech_advice_request(trimmed, &lower) {
+        build_tech_advice_reply(trimmed, workspace_name, workspace_files, None)
     } else if let Some(answer) = answer_general_coding_question(&lower, locale) {
         format_conversational_reply_with_workspace(
             locale,
@@ -1100,6 +1114,8 @@ fn build_scoped_conversational_reply_with_context(
             role_label,
             Some(&answer),
         )
+    } else if let Some(answer) = answer_howto_question(trimmed, &lower, locale) {
+        answer
     } else if let Some((sample, role)) = find_mentioned_file_role(&lower) {
         let rules = compact_rules_summary(sample);
         let detail = format!("{} {rules}", role.workflow_hint);
@@ -1145,6 +1161,286 @@ fn build_scoped_conversational_reply_with_context(
     };
 
     sanitize_assistant_reply(&raw)
+}
+
+fn answer_howto_question(trimmed: &str, lower: &str, locale: ReplyLocale) -> Option<String> {
+    if !is_question_or_howto_prompt(trimmed, lower) {
+        return None;
+    }
+
+    if lower.contains("video editor")
+        || lower.contains("video editing")
+        || lower.contains("timeline editor")
+        || (lower.contains("video")
+            && (lower.contains("edit") || lower.contains("editor") || lower.contains("app")))
+        || trimmed.contains("वीडियो एडिटर")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => [
+                "एक व्यावहारिक वीडियो एडिटर बनाने के मुख्य चरण:",
+                "1. आर्किटेक्चर: मीडिया डिकोड/एनकोड कोर, टाइमलाइन डेटा मॉडल, और हल्की UI लेयर को अलग रखें।",
+                "2. कोडेक्स व कंटेनर: FFmpeg/libx264/H.264/H.265, AAC ऑडियो, और MP4/MKV कंटेनरों के लिए डिकोडर-एनकोडर पाइपलाइन जोड़ें।",
+                "3. रेंडरिंग पाइपलाइन: प्रीव्यू के लिए कम-रेज़ोल्यूशन प्रॉक्सी फ़्रेम और GPU/Canvas रेंडरिंग इस्तेमाल करें।",
+                "4. UI और टाइमलाइन: मल्टी-ट्रैक टाइमलाइन, स्प्लिट/ट्रिम, कीफ़्रेम, और अनडू/रीडू कमांड स्टैक बनाएँ।",
+                "5. बिल्ड और टेस्ट: पहले क्लिप इम्पोर्ट -> कट -> MP4 एक्सपोर्ट MVP बनाएँ, फिर A/V सिंक और मेमोरी जाँचें।",
+            ]
+            .join("\n"),
+            ReplyLocale::Hinglish => [
+                "Ek practical video editor banane ke core steps:",
+                "1. Architecture: Media decode/encode core, timeline state model, aur UI layer ko alag rakhein.",
+                "2. Codecs & Containers: FFmpeg ke through H.264/H.265 video, AAC audio, aur MP4/MKV containers handle karein.",
+                "3. Rendering Pipeline: Smooth scrubbing ke liye proxy frames aur GPU/Canvas preview pipeline use karein.",
+                "4. UI & Timeline: Multi-track timeline, split/trim, drag-drop clips, aur undo/redo command stack banayein.",
+                "5. Build & Test: Pehle import -> trim -> export MVP banayein, phir A/V sync aur memory usage test karein.",
+            ]
+            .join("\n"),
+            ReplyLocale::English => [
+                "To build a video editor, split the work into five clear layers:",
+                "1. Architecture: Separate the media engine, non-destructive timeline state, and UI layer.",
+                "2. Codecs & Containers: Use FFmpeg (or platform media APIs) to handle H.264/H.265 + AAC inside MP4/MKV containers.",
+                "3. Rendering Pipeline: Decode preview frames off the UI thread, cache proxies, and composite on GPU/Canvas.",
+                "4. UI & Timeline: Build a multi-track timeline with playhead scrubbing, split/trim edits, and an undo/redo stack.",
+                "5. Build & Test: Ship an MVP (import -> cut -> export MP4) first, then test A/V sync and large-file memory bounds.",
+            ]
+            .join("\n"),
+        });
+    }
+
+    if lower.contains("plugin") || lower.contains("extension") || trimmed.contains("प्लगइन") {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "प्लगइन सिस्टम बनाने के लिए: (1) वर्जन्ड मैनिफेस्ट स्कीमा परिभाषित करें, (2) क्षमता सैंडबॉक्स से पहुँच सीमित रखें, (3) लोड/अनलोग व त्रुटि आइसोलेशन हुक जोड़ें, और (4) सैंपल प्लगइन के साथ कॉन्ट्रैक्ट टेस्ट लिखें।".to_owned(),
+            ReplyLocale::Hinglish => "Plugin system banane ke liye: (1) versioned manifest schema define karein, (2) capability sandbox se access limit rakhein, (3) load/unload aur error isolation hooks lagayein, aur (4) sample plugin ke saath contract tests likhein.".to_owned(),
+            ReplyLocale::English => "To design a safe plugin system: (1) define a versioned manifest schema with explicit capabilities, (2) load plugins behind a permission sandbox with timeouts, (3) expose a small host API with load/unload hooks, and (4) test with a sample plugin and contract tests.".to_owned(),
+        });
+    }
+
+    if lower.contains("create")
+        || lower.contains("build")
+        || lower.contains("make")
+        || lower.contains("design")
+        || lower.contains("develop")
+        || lower.contains("banaye")
+        || lower.contains("banaun")
+        || lower.contains("banau")
+        || lower.contains("banao")
+        || trimmed.includes("बनाएं")
+        || trimmed.includes("बनाएँ")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => [
+                "इसे चरणबद्ध तरीके से बनाने का व्यावहारिक रास्ता:",
+                "1. दायरा तय करें: मुख्य MVP प्रवाह और ज़रूरी इनपुट/आउटपुट लिखें।",
+                "2. आर्किटेक्चर बाँटें: डेटा/स्टेट मॉडल, कोर लॉजिक, और UI लेयर अलग रखें।",
+                "3. छोटा स्लाइस बनाएँ: पहले एक एंड-टू-एंड वर्किंग फ़्लो पूरा करें, फिर अतिरिक्त फ़ीचर जोड़ें।",
+                "4. जाँच और सुरक्षा: बाउंड्री चेक, एरर हैंडलिंग, और ऑटोमेटेड टेस्ट जोड़ें।",
+            ]
+            .join("\n"),
+            ReplyLocale::Hinglish => [
+                "Ise step-by-step banane ka practical approach:",
+                "1. Scope lock karein: core MVP flow aur zaroori inputs/outputs define karein.",
+                "2. Architecture split karein: state/data model, core logic, aur UI layer alag rakhein.",
+                "3. Vertical slice banayein: pehle ek end-to-end working path ship karein, phir polish karein.",
+                "4. Test & safety: error handling, validation, aur automated tests add karein.",
+            ]
+            .join("\n"),
+            ReplyLocale::English => [
+                "A practical way to build this step by step:",
+                "1. Define the MVP: list the single core user flow and its exact inputs and outputs.",
+                "2. Separate layers: keep the data/state model, core domain logic, and UI layer in distinct modules.",
+                "3. Ship a vertical slice: get one end-to-end path working first before adding extra features.",
+                "4. Build & verify: add validation, clean error handling, and focused tests early.",
+            ]
+            .join("\n"),
+        });
+    }
+
+    None
+}
+
+/// Concise, practical recommendation/comparison answer tied to the active workspace when loaded.
+pub fn build_tech_advice_reply(
+    prompt: &str,
+    workspace_name: Option<&str>,
+    workspace_files: &[String],
+    learned_docs_note: Option<&str>,
+) -> String {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let locale = detect_locale(trimmed);
+
+    let ws_context = workspace_name.filter(|w| !w.trim().is_empty()).map(|ws| {
+        let has_rust = workspace_files.iter().any(|p| p.ends_with(".rs") || p.ends_with("Cargo.toml"));
+        let has_kotlin = workspace_files.iter().any(|p| p.ends_with(".kt") || p.ends_with(".kts") || p.ends_with(".xml"));
+        let has_ts = workspace_files.iter().any(|p| p.ends_with(".ts") || p.ends_with(".tsx"));
+        let mut detected = Vec::new();
+        if has_rust {
+            detected.push("Rust");
+        }
+        if has_kotlin {
+            detected.push("Kotlin/Android XML");
+        }
+        if has_ts {
+            detected.push("TypeScript/React");
+        }
+        if detected.is_empty() {
+            format!("Workspace `{ws}` is open.")
+        } else {
+            format!("Workspace `{ws}` currently uses {}.", detected.join(" + "))
+        }
+    });
+
+    let is_android_video = (lower.contains("video") || lower.contains("editor") || lower.contains("वीडियो"))
+        && (lower.contains("android")
+            || lower.contains("mobile")
+            || lower.contains("kotlin")
+            || lower.contains("ndk")
+            || lower.contains("flutter")
+            || lower.contains("mediacodec")
+            || lower.contains("ऐप")
+            || lower.contains("मोबाइल"));
+
+    let mut reply = if is_android_video {
+        match locale {
+            ReplyLocale::HindiDevanagari => [
+                "Android वीडियो एडिटर के लिए व्यावहारिक स्टैक:",
+                "- कोर इंजन: कोडेक्स, कंटेनर और रेंडरिंग के लिए **Rust** (सुरक्षित मेमोरी और तेज़ प्रोसेसिंग)।",
+                "- UI लेयर: **Kotlin + XML** नेटिव टाइमलाइन और स्मूथ टच अनुभव के लिए।",
+                "- ब्रिज: **JNI** के ज़रिए Rust कोर को जोड़ें और हार्डवेयर डिकोड/एनकोड के लिए `MediaCodec` फ़ॉलबैक रखें।",
+                "- तुलना: **C++/NDK** भी तेज़ है (FFmpeg के साथ परिपक्व इकोसिस्टम), पर मेमोरी बग का जोखिम अधिक है; **Flutter** तेज़ UI प्रोटोटाइप देता है, पर भारी वीडियो/टाइमलाइन के लिए फिर भी नेटिव ब्रिज चाहिए।",
+            ]
+            .join("\n"),
+            ReplyLocale::Hinglish => [
+                "Android video editor ke liye recommended practical stack:",
+                "- Core engine: codecs, containers aur rendering ke liye **Rust** (memory-safe aur fast).",
+                "- UI layer: native timeline, gestures aur smooth playback ke liye **Kotlin + XML**.",
+                "- Bridge: **JNI** bridge se Rust core connect karein, aur hardware decode/encode ke liye `MediaCodec` fallback rakhein.",
+                "- Trade-offs: **C++/NDK** mein FFmpeg bindings mature hain par memory-safety bugs ka risk zyada hota hai; **Flutter** se UI jaldi banta hai par heavy timeline/video processing ke liye phir bhi native bridge lagta hai.",
+            ]
+            .join("\n"),
+            ReplyLocale::English => [
+                "Recommended stack for an Android video editor:",
+                "- Core engine: **Rust** for codecs, containers, and rendering (memory-safe with predictable native speed).",
+                "- UI layer: **Kotlin + XML** for responsive native timeline controls and gestures.",
+                "- Bridge: **JNI** connecting Kotlin to Rust, with a `MediaCodec` hardware decode/encode fallback.",
+                "- Trade-offs: **C++/NDK** has mature FFmpeg bindings but higher memory-bug risk; **Flutter** speeds up UI prototyping but still needs a native bridge for heavy video/timeline work.",
+            ]
+            .join("\n"),
+        }
+    } else if lower.contains("video") || lower.contains("editor") {
+        match locale {
+            ReplyLocale::HindiDevanagari => "वीडियो एडिटर के लिए: मीडिया कोर (कोडेक्स/कंटेनर/रेंडरिंग) **Rust** या **C++** में रखें, और प्लेटफ़ॉर्म के अनुसार नेटिव UI (Android पर **Kotlin + XML** + JNI/`MediaCodec`) जोड़ें।".to_owned(),
+            ReplyLocale::Hinglish => "Video editor ke liye: codecs, containers aur rendering core **Rust** (ya C++) mein rakhein, aur UI native layer mein banayein (Android par **Kotlin + XML** + JNI/`MediaCodec` fallback). **Flutter** sirf simple editors ke liye fast hai, heavy timelines ke liye native core best hai.".to_owned(),
+            ReplyLocale::English => "For a video editor: keep codecs, containers, and rendering in **Rust** (or C++ for mature FFmpeg bindings), and pair it with a native UI layer (**Kotlin + XML** on Android with JNI and `MediaCodec` fallback). **Flutter** works for lightweight apps, but heavy timeline scrubbing benefits from a native core.".to_owned(),
+        }
+    } else {
+        match locale {
+            ReplyLocale::HindiDevanagari => "स्टैक चुनाव के लिए नियम: (1) भारी प्रोसेसिंग/कोडेक्स/डेटा इंजन के लिए **Rust** (या परिपक्व C++ लाइब्रेरी हों तो C++), (2) Android UI के लिए **Kotlin + XML**, (3) डेस्कटॉप/वेब UI के लिए **TypeScript + React**। अपने लक्ष्य प्लेटफ़ॉर्म और मुख्य बाधा (स्पीड, बैटरी, या डेवलपमेंट गति) बताएँ।".to_owned(),
+            ReplyLocale::Hinglish => "Tech stack choose karne ka clear rule: (1) heavy compute/codecs/engine ke liye **Rust** (ya C++ agar existing native SDK ho), (2) Android UI ke liye **Kotlin + XML**, (3) web/desktop UI ke liye **TypeScript + React**. Target platform aur priority (speed vs dev time) batayein toh main exact compare de dunga.".to_owned(),
+            ReplyLocale::English => "Practical stack choice rule: (1) use **Rust** (or C++ when reusing mature native media SDKs) for performance-critical engines and codecs, (2) **Kotlin + XML** for responsive native Android UI, and (3) **TypeScript + React** for web/desktop UI. Share your target platform and main constraint if you want a head-to-head comparison.".to_owned(),
+        }
+    };
+
+    if let Some(ctx_line) = ws_context {
+        reply.push_str("\n\n");
+        reply.push_str(&ctx_line);
+    }
+    if let Some(docs) = learned_docs_note {
+        let d = docs.trim();
+        if !d.is_empty() {
+            reply.push_str("\n\n");
+            reply.push_str(d);
+        }
+    }
+    sanitize_assistant_reply(&reply)
+}
+
+/// Reads the persisted training-only internet toggle (defaults to `false`).
+pub fn get_training_internet_enabled(guard: &PathGuard, workspace_root: &Path) -> bool {
+    load_training_internet_enabled(guard, workspace_root)
+}
+
+/// Updates the persisted training-only internet toggle under `PathGuard`.
+pub fn set_training_internet_setting(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    enabled: bool,
+) -> Result<bool, String> {
+    set_training_internet_enabled(guard, workspace_root, enabled)
+}
+
+/// Explicit IPC bridge for `Learn Workflow` — enforces the hard offline gate before any fetch.
+/// Pasted excerpts always index locally even when `training_internet_enabled` is `false`.
+pub fn learn_web_workflow_via_bridge(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    url: &str,
+    excerpt: Option<&str>,
+) -> WebWorkflowActionReply {
+    if let Some(text) = excerpt.filter(|t| !t.trim().is_empty()) {
+        return learn_workflow_from_excerpt(guard, workspace_root, url, text);
+    }
+    match learn_workflow_from_url(guard, workspace_root, url, &OfflineDefaultFetcher) {
+        Ok(reply) => reply,
+        Err(_) => WebWorkflowActionReply {
+            status: WebWorkflowStatus::Offline,
+            message: "Turn on Internet for Training to fetch web links, or paste text below to index locally.".to_owned(),
+            entry: None,
+            entries: WebWorkflowStore::load_or_default(guard, workspace_root).entries,
+            training_internet_enabled: false,
+        },
+    }
+}
+
+/// Explicit IPC bridge for `Re-index` — enforces the same hard offline gate.
+pub fn reindex_web_workflow_via_bridge(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    url: &str,
+) -> WebWorkflowActionReply {
+    learn_web_workflow_via_bridge(guard, workspace_root, url, None)
+}
+
+/// Explicit IPC bridge for removing a learned web workflow link.
+pub fn remove_web_workflow_via_bridge(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    url: &str,
+) -> WebWorkflowActionReply {
+    remove_web_workflow(guard, workspace_root, url)
+}
+
+/// Explicit IPC bridge for topic-based Research & Train.
+/// Always enforces `training_internet_enabled` before any outbound search call.
+/// Pasted notes index locally even when internet for training is OFF.
+pub fn research_web_topic_via_bridge(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    query: &str,
+    notes: Option<&str>,
+) -> WebWorkflowActionReply {
+    if let Some(text) = notes.filter(|t| !t.trim().is_empty()) {
+        return learn_topic_from_notes(guard, workspace_root, query, text);
+    }
+    match research_topic_online(guard, workspace_root, query, &OfflineDefaultFetcher) {
+        Ok(reply) => reply,
+        Err(_) => WebWorkflowActionReply {
+            status: WebWorkflowStatus::Offline,
+            message: "Turn on Internet for Training to research topics online, or paste notes below to index locally.".to_owned(),
+            entry: None,
+            entries: WebWorkflowStore::load_or_default(guard, workspace_root).entries,
+            training_internet_enabled: false,
+        },
+    }
+}
+
+/// Explicit IPC bridge for multi-file local snippet ingestion (builds `RepoWorkflowSummary`).
+pub fn learn_repo_snippets_via_bridge(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    url: &str,
+    snippets: &[RepoFileSnippet],
+) -> WebWorkflowActionReply {
+    learn_repo_from_snippets(guard, workspace_root, url, snippets)
 }
 
 /// Produces a concise, natural conversational reply in Hindi, Hinglish, or English
@@ -1260,7 +1556,9 @@ pub fn handle_chat_turn(
     let workspace_files = collect_workspace_file_summary(guard, workspace_root, safe_ws);
     let workflow = scan_workspace_workflow(guard, workspace_root, safe_ws).ok();
 
-    let stripped = strip_plan_prefix(prompt);
+    let learned_store = LearnedPatternsStore::load_or_default(guard, workspace_root);
+    let typo_corrected = learned_store.apply_typo_corrections(prompt);
+    let stripped = strip_plan_prefix(&typo_corrected);
     let normalized = normalize_for_intent_routing(stripped);
     let intent_ctx = IntentContext {
         guard,
@@ -1314,15 +1612,68 @@ pub fn handle_chat_turn(
         .or_else(|| workflow.as_ref().and_then(FolderWorkflowSummary::primary_language))
         .unwrap_or("plain-text");
 
-    if matches!(intent, UserIntent::AnswerOnly) {
-        let reply = build_scoped_conversational_reply_with_context(
+    if matches!(intent, UserIntent::SelfAudit) {
+        let mut store = LearnedPatternsStore::load_or_default(guard, workspace_root);
+        store.ingest_baseline_store_if_present(guard, workspace_root);
+        let web_store = WebWorkflowStore::load_or_default(guard, workspace_root);
+        return ChatTurnResponse {
+            ok: true,
+            reply: sanitize_assistant_reply(&format_self_learning_status_with_docs(
+                &store,
+                locale,
+                web_store.entries.len(),
+            )),
+            affected_files: Vec::new(),
+            has_diff: false,
+        };
+    }
+
+    if matches!(intent, UserIntent::TechAdvice) {
+        let web_store = WebWorkflowStore::load_or_default(guard, workspace_root);
+        let matched = web_store.match_for_prompt(prompt, 2);
+        let doc_note = format_matching_workflows_note(&matched);
+        let reply = build_tech_advice_reply(
             prompt,
             Some(safe_ws),
-            req.active_file_path.as_deref(),
-            language,
             &workspace_files,
-            workflow.as_ref(),
+            doc_note.as_deref(),
         );
+        return ChatTurnResponse {
+            ok: true,
+            reply,
+            affected_files: Vec::new(),
+            has_diff: false,
+        };
+    }
+
+    if matches!(intent, UserIntent::AnswerOnly) {
+        let web_store = WebWorkflowStore::load_or_default(guard, workspace_root);
+        let matched = web_store.match_for_prompt(prompt, 2);
+        let p_trimmed = prompt.trim();
+        let p_lower = p_trimmed.to_ascii_lowercase();
+        let mut reply = if let Some(first) = matched.first() {
+            if is_code_logic_query(p_trimmed, &p_lower) {
+                sanitize_assistant_reply(&format_code_logic_explanation(first, locale))
+            } else {
+                sanitize_assistant_reply(&format_learned_workflow_detail(first, locale))
+            }
+        } else {
+            build_scoped_conversational_reply_with_context(
+                prompt,
+                Some(safe_ws),
+                req.active_file_path.as_deref(),
+                language,
+                &workspace_files,
+                workflow.as_ref(),
+            )
+        };
+        if matched.len() > 1 {
+            if let Some(doc_note) = format_matching_workflows_note(&matched[1..]) {
+                reply.push_str("\n\n");
+                reply.push_str(&doc_note);
+                reply = sanitize_assistant_reply(&reply);
+            }
+        }
         let recorded = prepare_turn_context_with_file(
             guard,
             workspace_root,
