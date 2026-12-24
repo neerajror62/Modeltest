@@ -1,31 +1,37 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod workspace_ipc;
 
 use bridge::HostState;
-use std::env;
+use tauri::Manager;
 
 fn main() {
-    let workspace_root = env::current_dir().unwrap_or_default();
-    let host_state = HostState::new(workspace_root);
-
     tauri::Builder::default()
-        .manage(host_state)
+        .setup(|app| {
+            let root = app.path().app_local_data_dir()?;
+            let resources = app.path().resource_dir()?;
+            app.manage(HostState::new(root, &resources).map_err(std::io::Error::other)?);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
-            bridge::get_ram_status,
-            bridge::add_restricted_path,
-            bridge::check_workspace_switch,
-            bridge::verify_plugin_caps,
-            bridge::build_diff_preview,
-            bridge::restore_backup_snapshot,
-            bridge::export_sanitized_workspace,
-            bridge::safe_import_artifact,
-            bridge::scaffold_model,
-            bridge::handle_chat_message,
+            bridge::get_snapshot,
+            bridge::runtime_readiness,
             bridge::set_engine_power,
-            bridge::run_background_cmd,
-            bridge::stop_background_cmd,
+            bridge::set_engine_ram_cap,
+            bridge::workspace_action,
+            bridge::handle_chat_message,
+            bridge::cancel_chat_message,
+            bridge::pick_local_folder,
+            bridge::read_local_file,
+            bridge::get_batch_review,
+            bridge::resolve_batch_review,
         ])
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<HostState>().shutdown();
+            }
+        })
         .run(tauri::generate_context!())
-        .expect("error while running WinEngine Workbench");
+        .expect("could not start the embedded workbench");
 }

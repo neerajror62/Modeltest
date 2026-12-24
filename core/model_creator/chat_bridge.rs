@@ -3,7 +3,8 @@
 //! returning strictly clean user-facing text responses with zero internal telemetry.
 
 use crate::path_guard::PathGuard;
-use crate::redactor::redact_text;
+use crate::engine_runner::prepare_turn_context;
+use crate::lang_rulebook::language_for_file;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -48,7 +49,7 @@ pub fn handle_chat_turn(
     if req.engine_mode != ChatEngineMode::Running {
         return ChatTurnResponse {
             ok: false,
-            reply: "The local engine is currently paused or off. Start it from Controls before sending a prompt.".to_string(),
+            reply: "The local engine is currently paused or off. Turn it on before sending a prompt.".to_string(),
         };
     }
 
@@ -76,16 +77,16 @@ pub fn handle_chat_turn(
         }
     }
 
-    let cleaned_prompt = redact_text(prompt, guard.restricted_paths(), workspace_root).redacted;
-    let file_note = match req.active_file_path.as_deref() {
-        Some(p) if !p.trim().is_empty() => format!(" Context: {}.", p.trim()),
-        _ => String::new(),
-    };
-
+    let language = req.active_file_path.as_deref().and_then(language_for_file).unwrap_or("plain-text");
+    let reply = "No local model is connected.";
+    let recorded = prepare_turn_context(guard, workspace_root, safe_ws, language, prompt)
+        .and_then(|(mut memory, _)| {
+            memory.remember_fact(guard, workspace_root, "language", language);
+            memory.record_turn(guard, workspace_root, prompt, reply);
+            memory.save(guard, workspace_root, safe_ws)
+        });
     ChatTurnResponse {
-        ok: true,
-        reply: format!(
-            "Received in workspace '{safe_ws}'.{file_note} Prompt recorded: \"{cleaned_prompt}\". Connect a local quantized model under local_paths/models/ to generate offline completions."
-        ),
+        ok: recorded.is_ok(),
+        reply: if recorded.is_ok() { reply.into() } else { "Could not save this chat turn.".into() },
     }
 }

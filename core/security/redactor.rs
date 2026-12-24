@@ -21,7 +21,7 @@ pub fn redact_text(input: &str, restricted_paths: &[String], workspace_root: &Pa
     let patterns: &[(&str, &str, &str)] = &[
         ("secret_key", r"\b(sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED_SECRET]"),
         ("bearer_token", r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}", "Bearer [REDACTED_TOKEN]"),
-        ("env_secret", r"(?i)\b(API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD|PRIVATE_KEY)\s*[:=]\s*['\"]?[^\s'\"]{6,}['\"]?", "$1=[REDACTED_SECRET]"),
+        ("env_secret", r#"(?i)\b(API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD|PRIVATE_KEY)\s*[:=]\s*['"]?[^\s'"]{6,}['"]?"#, "$1=[REDACTED_SECRET]"),
     ];
 
     for (cat, pat, replacement) in patterns {

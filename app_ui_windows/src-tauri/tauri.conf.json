@@ -3,12 +3,11 @@
   "version": "1.0.0",
   "identifier": "com.winengine.workbench",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:3000",
     "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "frontendDist": "../../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "WinEngine Workbench",
@@ -20,7 +19,24 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:3000"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "resources": {
+      "../../local_paths/rom_cache/languages/": "defaults/local_paths/rom_cache/languages/",
+      "../../local_paths/rom_cache/rules/toolchains/": "defaults/local_paths/rom_cache/rules/toolchains/",
+      "../../local_paths/plugins/plugins_registry.json": "defaults/local_paths/plugins/plugins_registry.json"
+    },
+    "icon": [
+      "workbench.ico",
+      "workbench.png"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      }
     }
   }
 }

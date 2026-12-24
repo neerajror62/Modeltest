@@ -1,407 +1,221 @@
-import {
-  ShieldCheck,
-  FolderKanban,
-  Puzzle,
-  FileDiff as FileDiffIcon,
-  Files,
-  MessageSquare,
-  X,
-} from 'lucide-react';
-import { hostBridge } from '../host/bridge';
-import { useUiStore, type ActiveView } from './state/uiStore';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Settings, X } from 'lucide-react';
+import { hostBridge, type BatchReviewSummary } from '../host/bridge';
+import { useUiStore } from './state/uiStore';
+import { folderTree, isLocalPathAllowed, localFolderBridge, type LocalFolder } from './state/localFolderBridge';
 import { FolderTreePanel } from './components/FolderTreePanel';
 import { CodeViewerPanel } from './components/CodeViewerPanel';
 import { ChatPanel } from './components/ChatPanel';
-import { PowerControls } from './components/PowerControls';
-import { RamGovernorPanel } from './components/RamGovernorPanel';
-import { RestrictedAreaPanel } from './components/RestrictedAreaPanel';
-import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
-import { PluginsPanel } from './components/PluginsPanel';
-import { DiffReviewPanel } from './components/DiffReviewPanel';
 import { TopPowerBar } from './components/TopPowerBar';
-import { TerminalPanel } from './components/TerminalPanel';
-
-const ACTIVITY_ITEMS: Array<{ id: ActiveView; label: string; icon: typeof Files }> = [
-  { id: 'explorer', label: 'Explorer', icon: Files },
-  { id: 'chat', label: 'Chat', icon: MessageSquare },
-  { id: 'controls', label: 'Controls', icon: ShieldCheck },
-  { id: 'workspaces', label: 'Workspaces', icon: FolderKanban },
-  { id: 'plugins', label: 'Plugins', icon: Puzzle },
-  { id: 'review', label: 'Diff Review', icon: FileDiffIcon },
-];
+import { BatchReview } from './components/DiffReviewPanel';
+import { SettingsDrawer } from './components/SettingsDrawer';
 
 export function App() {
-  const {
-    snapshot,
-    setSnapshot,
-    fileTree,
-    diffs,
-    setDiffs,
-    activeView,
-    setActiveView,
-    tabs,
-    setTabs,
-    activeTabId,
-    setActiveTabId,
-    openFileTab,
-    openDiffTab,
-    updateTabDraft,
-    discardTabDraft,
-    closeTab,
-    feedback,
-    setFeedback,
-    error,
-    refresh,
-  } = useUiStore();
-
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const activeFilePath = activeTab?.kind === 'file' ? activeTab.path : null;
-
-  const handleSaveTab = async () => {
-    if (!activeTab || activeTab.kind !== 'file' || activeTab.draft === undefined) return;
-    const res = await hostBridge.saveFile(activeTab.path, activeTab.draft);
-    if (!res.ok) {
-      setFeedback(res.error ?? 'Save failed.');
-      return;
-    }
-    if (res.snapshot) setSnapshot(res.snapshot);
-    if (res.diffs) setDiffs(res.diffs);
-    setTabs((prev) =>
-      prev.map((t) => (t.id === activeTab.id ? { ...t, content: activeTab.draft } : t)),
-    );
-    setFeedback(res.message ?? 'Saved.');
+  const ui = useUiStore();
+  const { snapshot, setSnapshot, tabs, setTabs, activeTabId, setActiveTabId, setFeedback } = ui;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [folder, setFolder] = useState<LocalFolder | null>(null);
+  const selection = useRef(0);
+  const revision = useRef(0);
+  const [batch, setBatch] = useState<BatchReviewSummary | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const batchInFlight = useRef(false);
+  const saveInFlight = useRef(false);
+  const workspace = snapshot?.active_workspace_id;
+  useEffect(() => {
+    let active = true;
+    void hostBridge.getBatchReview().then((summary) => {
+      if (active) setBatch(summary);
+    }).catch(() => { if (active) setBatch(null); });
+    return () => { active = false; };
+  }, [workspace]);
+  const localTree = useMemo(() => folder && snapshot ? folderTree(folder, snapshot.restricted_paths) : [],
+    [folder, snapshot]);
+  const clearTabs = () => {
+    revision.current++;
+    selection.current++;
+    setTabs([]);
+    setActiveTabId(null);
   };
 
-  const handleRollback = async (relativePath: string) => {
-    const res = await hostBridge.rollbackFile(relativePath);
-    if (!res.ok) {
-      setFeedback(res.error ?? 'Rollback failed.');
-      return;
-    }
-    setSnapshot(res.snapshot);
-    if (res.diffs) setDiffs(res.diffs);
-    const refreshed = await hostBridge.readFile(relativePath);
-    if (refreshed.ok && refreshed.content !== undefined) {
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.kind === 'file' && t.path === relativePath
-            ? { ...t, content: refreshed.content, draft: refreshed.content }
-            : t,
-        ),
-      );
-    }
-    setTabs((prev) => prev.filter((t) => !(t.kind === 'diff' && t.path === relativePath)));
-    setFeedback(res.message ?? 'Restored from backup snapshot.');
-  };
-
-  if (error) {
+  if (ui.error || !snapshot) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#18181b] p-6 text-center">
-        <div className="max-w-md rounded-lg border border-red-900/60 bg-[#1f2024] p-5 space-y-2">
-          <h1 className="text-base font-semibold text-red-200">Host Bridge Offline</h1>
-          <p className="text-xs text-zinc-400">{error}</p>
-        </div>
+      <div className="flex h-screen items-center justify-center bg-[#18181b] text-sm text-zinc-300">
+        {ui.error ? 'Open the installed Windows workbench to continue.' : 'Loading WinEngine Workbench…'}
       </div>
     );
   }
 
-  if (!snapshot) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-[#18181b] text-sm text-zinc-400">
-        Loading WinEngine Workbench...
-      </div>
-    );
-  }
+  const tabsVisible = folder ? tabs.filter((tab) => isLocalPathAllowed(tab.path, snapshot.restricted_paths)) : tabs;
+  const active = tabsVisible.find((tab) => tab.id === activeTabId);
+  const activeFilePath = active?.kind === 'file' ? active.path : null;
+  const showFolder = (next: LocalFolder) => {
+    clearTabs();
+    setFolder(next);
+    setFeedback(null);
+  };
 
-  const stateColor =
-    snapshot.engine_state === 'RUNNING'
-      ? 'text-emerald-400'
-      : snapshot.engine_state === 'PAUSED'
-        ? 'text-amber-400'
-        : 'text-zinc-300';
+  const openFile = async (path: string) => {
+    const request = ++selection.current;
+    try {
+      if (!folder) {
+        const id = `file:${path}`;
+        const result = await hostBridge.readFile(path);
+        if (request !== selection.current) return;
+        if (!result.ok || result.content === undefined) {
+          setFeedback('Could not open this file.');
+          return;
+        }
+        const content = result.content;
+        setTabs((current) => current.some((tab) => tab.id === id) ? current : [...current, {
+          id, label: path.split('/').at(-1) ?? path, path, kind: 'file', content, draft: content,
+          editable: Boolean(result.editable),
+        }]);
+        setActiveTabId(id);
+        return;
+      }
+      const id = `local:${path}`;
+      if (!isLocalPathAllowed(path, snapshot.restricted_paths)) {
+        setFeedback('This file is restricted.');
+        return;
+      }
+      if (!tabsVisible.some((tab) => tab.id === id)) {
+        const content = await localFolderBridge.read(folder, path, snapshot.restricted_paths);
+        if (request !== selection.current) return;
+        setTabs((current) => current.some((tab) => tab.id === id) ? current : [...current, {
+          id, label: path.split('/').at(-1) ?? path, path, kind: 'file', content, editable: false,
+        }]);
+      }
+      setActiveTabId(id);
+    } catch {
+      if (request === selection.current) setFeedback('Could not open this file.');
+    }
+  };
+
+  const save = async () => {
+    if (batchInFlight.current || saveInFlight.current || folder || active?.kind !== 'file' || active.draft === undefined) return;
+    const saved = active.draft;
+    saveInFlight.current = true;
+    const generation = revision.current;
+    try {
+      const response = await hostBridge.saveFile(active.path, saved, active.content ?? '');
+      if (generation !== revision.current) return;
+      if (!response.ok) {
+        setFeedback('Could not save the file.');
+        return;
+      }
+      if (response.snapshot) setSnapshot(response.snapshot);
+      if (response.diffs) ui.setDiffs(response.diffs);
+      setTabs((current) => current.map((tab) => tab.id === active.id ? { ...tab, content: saved } : tab));
+      setFeedback('File saved.');
+    } catch {
+      setFeedback('Could not save the file.');
+    } finally {
+      saveInFlight.current = false;
+    }
+  };
+
+  const visibleBatch = !folder && batch?.workspace === workspace ? batch : null;
+  const resolveBatch = async (apply: boolean) => {
+    if (!visibleBatch || batchInFlight.current || (apply && saveInFlight.current)) return;
+    batchInFlight.current = true;
+    setBatchBusy(true);
+    const prefix = `local_paths/workspaces/${visibleBatch.workspace}/`;
+    const changedPaths = new Set(visibleBatch.paths.map((path) => `${prefix}${path}`.toLowerCase()));
+    const dirty = tabs.filter((tab) => tab.editable && tab.draft !== tab.content &&
+      tab.path.startsWith(prefix)).map((tab) => tab.path.slice(prefix.length));
+    try {
+      const outcome = await hostBridge.resolveBatchReview(visibleBatch.revision, apply, dirty);
+      if (outcome === 'applied' || outcome === 'recovery_required') {
+        selection.current++;
+        setTabs((current) => current.filter((tab) => !changedPaths.has(tab.path.toLowerCase()) ||
+          (tab.editable && tab.draft !== tab.content)));
+        await ui.refresh();
+      }
+      setFeedback({
+        applied: 'Batch applied.',
+        cancelled: 'Batch cancelled.',
+        conflict: 'A target changed or has unsaved edits. Review it before trying again.',
+        unavailable: 'Batch apply is unavailable at the current engine state or memory limit.',
+        rolled_back: 'Batch stopped and the files were restored.',
+        recovery_required: 'Some files could not be restored safely. Their backups were kept.',
+      }[outcome]);
+      const next = await hostBridge.getBatchReview();
+      setBatch(next);
+    } catch {
+      setFeedback('Could not complete batch review.');
+    } finally {
+      batchInFlight.current = false;
+      setBatchBusy(false);
+    }
+  };
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#18181b] text-zinc-100">
-      <header className="flex h-11 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-[#1f2024] px-4">
-        <span
-          className="font-semibold tracking-tight text-zinc-100 whitespace-nowrap shrink-0"
-          style={{ fontFamily: 'var(--font-display)' }}
-        >
-          WinEngine Workbench
-        </span>
-        <nav aria-label="Primary sections" className="hidden lg:flex items-center gap-5 text-xs font-medium">
-          {ACTIVITY_ITEMS.map((item) => {
-            const active = activeView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveView(item.id)}
-                className={`transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'text-zinc-100 underline underline-offset-8 decoration-blue-500'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
-        <TopPowerBar
-          engineState={snapshot.engine_state}
-          onAction={async (action) => {
-            const res = await hostBridge.lifecycle(action);
-            setSnapshot(res.snapshot);
-            setFeedback(res.message ?? `Action ${action} applied.`);
-          }}
-        />
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#18181b] text-zinc-100">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-[#1f2024] px-3">
+        <span className="truncate text-sm font-semibold">WinEngine Workbench</span>
+        <div className="flex shrink-0 items-center gap-2">
+          <TopPowerBar engineState={snapshot.engine_state} onAction={async (action) => {
+            try {
+              const response = await hostBridge.lifecycle(action);
+              setSnapshot(response.snapshot);
+              if (!response.ok) setFeedback(response.message ?? 'That power action is unavailable.');
+            } catch {
+              setFeedback('Could not update engine power.');
+            }
+          }} />
+          <button type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
+            title="Settings" onClick={() => setSettingsOpen(true)} className="rounded p-2 hover:bg-zinc-700">
+            <Settings className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
+      {ui.feedback && (
+        <div role="status" className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-3 py-1 text-xs">
+          <span>{ui.feedback}</span>
+          <button type="button" aria-label="Dismiss message" onClick={() => setFeedback(null)}>
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <nav
-          aria-label="Workbench sidebar"
-          className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-zinc-800 bg-[#1a1b1f] py-2"
-        >
-          {ACTIVITY_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-label={item.label}
-                title={item.label}
-                onClick={() => setActiveView(item.id)}
-                className={`flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-                  active
-                    ? 'bg-zinc-800 text-zinc-100'
-                    : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'
-                }`}
-              >
-                <Icon className="h-4 w-4" aria-hidden="true" />
-              </button>
-            );
-          })}
-        </nav>
-
-        <FolderTreePanel
-          workspaceId={snapshot.active_workspace_id}
-          nodes={fileTree}
-          activePath={activeFilePath}
-          onSelectFile={(p) => void openFileTab(p)}
-        />
-
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#18181b]">
-          {feedback && (
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-[#22242a] px-4 py-1.5 text-xs text-zinc-200">
-              <span className="truncate">{feedback}</span>
-              <button
-                type="button"
-                aria-label="Dismiss message"
-                onClick={() => setFeedback(null)}
-                className="text-zinc-400 hover:text-zinc-100 shrink-0"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
-
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {activeView === 'explorer' && (
-              <>
-                <aside
-                  aria-label="Docked chat panel"
-                  className="flex w-[300px] lg:w-[340px] shrink-0 flex-col border-r border-zinc-800 bg-[#18181b] overflow-hidden"
-                >
-                  <ChatPanel
-                    compact
-                    activeFilePath={activeFilePath}
-                    onSend={async (prompt, signal) => {
-                      const res = await hostBridge.sendChatTurn(prompt, activeFilePath, signal);
-                      return res.reply;
-                    }}
-                  />
-                </aside>
-                <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                  <CodeViewerPanel
-                    tabs={tabs}
-                    activeTabId={activeTabId}
-                    diffs={diffs}
-                    onSelectTab={setActiveTabId}
-                    onCloseTab={closeTab}
-                    onChangeDraft={updateTabDraft}
-                    onSaveActive={() => void handleSaveTab()}
-                    onDiscardActive={discardTabDraft}
-                    onRollbackDiff={(rel) => void handleRollback(rel)}
-                    onOpenSampleWorkspaceFile={() =>
-                      void openFileTab('local_paths/workspaces/default_ws/project_graph.json')
-                    }
-                    onOpenControls={() => setActiveView('controls')}
-                  />
-                </div>
-              </>
-            )}
-
-            {activeView === 'chat' && (
-              <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                <ChatPanel
-                  activeFilePath={activeFilePath}
-                  onSend={async (prompt, signal) => {
-                    const res = await hostBridge.sendChatTurn(prompt, activeFilePath, signal);
-                    return res.reply;
-                  }}
-                />
-              </div>
-            )}
-
-            {activeView !== 'explorer' && activeView !== 'chat' && (
-            <div className="min-h-0 flex-1 overflow-y-auto p-5 lg:p-6">
-              <div className="mx-auto max-w-5xl space-y-4">
-                {activeView === 'controls' && (
-                  <div className="space-y-4">
-                    <div className="border-b border-zinc-800 pb-3">
-                      <h1
-                        className="text-xl font-semibold tracking-tight text-zinc-100"
-                        style={{ fontFamily: 'var(--font-display)' }}
-                      >
-                        Controls &amp; Guard
-                      </h1>
-                      <p className="mt-1 text-sm text-zinc-400">
-                        Manual engine power controls, RAM limit, and canonical restricted-path blocklist.
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                      <PowerControls
-                        engineState={snapshot.engine_state}
-                        onAction={async (action) => {
-                          const res = await hostBridge.lifecycle(action);
-                          setSnapshot(res.snapshot);
-                          setFeedback(res.message ?? `Action ${action} applied.`);
-                        }}
-                      />
-                      <RamGovernorPanel
-                        snapshot={snapshot}
-                        onUpdateCap={async (mb) => {
-                          const res = await hostBridge.setMaxRam(mb);
-                          setSnapshot(res.snapshot);
-                          setFeedback(`Max RAM limit set to ${res.snapshot.max_ram_mb} MB.`);
-                        }}
-                      />
-                    </div>
-
-                    <RestrictedAreaPanel
-                      paths={snapshot.restricted_paths}
-                      onAdd={async (entry) => {
-                        const res = await hostBridge.addRestrictedPath(entry);
-                        setSnapshot(res.snapshot);
-                        setFeedback(res.ok ? 'Added restricted path rule.' : res.error ?? 'Could not add path.');
-                      }}
-                      onRemove={async (entry) => {
-                        const res = await hostBridge.removeRestrictedPath(entry);
-                        setSnapshot(res.snapshot);
-                        setFeedback('Removed restricted path rule.');
-                      }}
-                      onProbe={async (entry) => {
-                        const res = await hostBridge.probePath(entry);
-                        return res.allowed
-                          ? 'ALLOWED · Inside workspace boundary'
-                          : `BLOCKED · ${res.reason}`;
-                      }}
-                    />
-                  </div>
-                )}
-
-                {activeView === 'workspaces' && (
-                  <WorkspaceSwitcher
-                    snapshot={snapshot}
-                    onCreate={async (id, name, platform, lang) => {
-                      const res = await hostBridge.createWorkspace(id, name, platform, lang);
-                      setSnapshot(res.snapshot);
-                      setFeedback(res.ok ? `Created workspace '${id}'.` : res.error ?? 'Could not create workspace.');
-                      await refresh();
-                    }}
-                    onSwitch={async (id) => {
-                      const res = await hostBridge.switchWorkspace(id);
-                      setSnapshot(res.snapshot);
-                      setFeedback(res.ok ? `Switched workspace to '${id}'.` : res.error ?? 'Switch blocked.');
-                    }}
-                    onPromote={async (id, lang) => {
-                      const res = await hostBridge.promoteWorkspaceCache(id, lang, true);
-                      setSnapshot(res.snapshot);
-                      setFeedback(res.message ?? res.error ?? 'Promotion request processed.');
-                    }}
-                  />
-                )}
-
-                {activeView === 'plugins' && (
-                  <PluginsPanel
-                    plugins={snapshot.plugins}
-                    onToggle={async (id, enabled) => {
-                      const res = await hostBridge.togglePlugin(id, enabled);
-                      setSnapshot(res.snapshot);
-                      setFeedback(
-                        res.ok
-                          ? `Plugin '${id}' ${enabled ? 'enabled' : 'disabled'}.`
-                          : res.error ?? 'Plugin toggle denied.',
-                      );
-                    }}
-                  />
-                )}
-
-                {activeView === 'review' && (
-                  <DiffReviewPanel
-                    diffs={diffs}
-                    onRollback={handleRollback}
-                    onOpenDiffTab={openDiffTab}
-                    onExport={async () => {
-                      const res = await hostBridge.exportWorkspace();
-                      if (res.ok) {
-                        setFeedback(
-                          `Export package ready (${res.manifest.included_files.length} files, ${res.manifest.excluded_count} excluded).`,
-                        );
-                        return res.manifest;
-                      }
-                      return null;
-                    }}
-                  />
-                )}
-              </div>
-            </div>
-            )}
-          </div>
-
-          <TerminalPanel
-            workspaceId={snapshot.active_workspace_id}
-            onRun={async (sessionId, cmd, signal) => {
-              const res = await hostBridge.runTerminalCommand(
-                sessionId,
-                cmd,
-                `local_paths/workspaces/${snapshot.active_workspace_id}`,
-                signal,
-              );
-              return res;
-            }}
-            onStop={async (sessionId) => {
-              await hostBridge.stopTerminalCommand(sessionId);
-            }}
-          />
+        <FolderTreePanel workspaceId={folder ? 'Local folder' : snapshot.active_workspace_id}
+          nodes={folder ? localTree : ui.fileTree} activePath={activeFilePath}
+          onSelectFile={(path) => void openFile(path)} onOpenFolder={showFolder} onError={setFeedback} />
+        <aside aria-label="Chat" className="flex w-[28%] min-w-32 max-w-96 flex-col border-r border-zinc-800">
+          {visibleBatch && <BatchReview paths={visibleBatch.paths} busy={batchBusy}
+            canApply={snapshot.engine_state === 'RUNNING'} onApply={() => void resolveBatch(true)}
+            onCancel={() => void resolveBatch(false)} />}
+          <ChatPanel key={snapshot.active_workspace_id} compact activeFilePath={activeFilePath}
+            onSend={async (prompt, signal) => {
+              const reply = await hostBridge.sendChatTurn(prompt, folder ? null : activeFilePath, signal);
+              if (!signal.aborted) void hostBridge.getBatchReview().then(setBatch).catch(() => undefined);
+              return reply.reply;
+            }} />
+        </aside>
+        <main aria-label="Code Editor" className="flex min-w-0 flex-1 flex-col">
+          <CodeViewerPanel tabs={tabsVisible} activeTabId={activeTabId} diffs={[]}
+            onSelectTab={(id) => { selection.current++; setActiveTabId(id); }}
+            onCloseTab={(id) => { selection.current++; ui.closeTab(id); }}
+            onChangeDraft={(id, value) => { if (!batchInFlight.current) ui.updateTabDraft(id, value); }} onSaveActive={() => void save()}
+            onDiscardActive={ui.discardTabDraft} onRollbackDiff={() => undefined} />
         </main>
       </div>
-
-      {/* Minimal Status Bar: state badge + active workspace + dirty count only */}
-      <footer
-        aria-label="Status bar"
-        className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-[#1f2024] px-3 text-[11px] font-mono tabular-nums text-zinc-400"
-      >
-        <div className="flex items-center gap-3">
-          <span className={stateColor}>{snapshot.engine_state}</span>
-          <span aria-hidden="true">·</span>
-          <span>{snapshot.active_workspace_id}</span>
-        </div>
-        <div>{snapshot.dirty_count} dirty</div>
+      <footer aria-label="Status bar" className="flex h-6 shrink-0 justify-between border-t border-zinc-800 bg-[#1f2024] px-3 text-[11px] text-zinc-400">
+        <span>{snapshot.engine_state} · {folder ? 'Local folder (read only)' : snapshot.active_workspace_id}</span>
+        <span>{!folder && `${snapshot.dirty_count} changed`}</span>
       </footer>
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} snapshot={snapshot}
+        onFeedback={setFeedback} onSwitch={() => { clearTabs(); setFolder(null); }}
+        onUpdate={(updated, refreshFiles) => {
+          setSnapshot(updated);
+          if (refreshFiles) {
+            clearTabs();
+            void ui.refresh();
+          }
+        }} />
     </div>
   );
 }

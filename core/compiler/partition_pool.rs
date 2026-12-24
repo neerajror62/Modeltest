@@ -72,6 +72,10 @@ impl PartitionPool {
         false
     }
 
+    pub(crate) fn release(&mut self, lease_id: &str) {
+        self.leases.remove(lease_id);
+    }
+
     pub fn clear_orphans(&mut self) -> usize {
         let mut cleared = 0;
         for lease in self.leases.values_mut() {

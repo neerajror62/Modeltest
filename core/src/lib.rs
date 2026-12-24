@@ -159,3 +159,42 @@ pub mod cmd_session;
 
 
 
+#[path = "../model_core/memory_ledger.rs"]
+pub mod memory_ledger;
+#[path = "../model_core/lang_rulebook.rs"]
+pub mod lang_rulebook;
+#[path = "../model_core/compiler_driver.rs"]
+pub mod compiler_driver;
+#[path = "../model_core/fusion_kernels.rs"]
+pub mod fusion_kernels;
+
+#[path = "../batch_edit/edit_plan.rs"]
+pub mod edit_plan;
+#[path = "../batch_edit/conflict_guard.rs"]
+pub mod conflict_guard;
+#[path = "../batch_edit/batch_applier.rs"]
+pub mod batch_applier;
+#[path = "../model_core/batch_planner_hook.rs"]
+pub mod batch_planner_hook;
+#[path = "../model_core/chunk_gate.rs"]
+pub mod chunk_gate;
+
+#[path = "../model_core/attention_planner.rs"]
+pub mod attention_planner;
+#[path = "../model_core/grammar_guard.rs"]
+pub mod grammar_guard;
+#[path = "../model_core/speculative_verifier.rs"]
+pub mod speculative_verifier;
+#[path = "../model_core/model_telemetry_sink.rs"]
+pub(crate) mod model_telemetry_sink;
+
+#[path = "../weights_runtime/weight_loader.rs"]
+pub mod weight_loader;
+#[path = "../weights_runtime/vocab_bridge.rs"]
+pub mod vocab_bridge;
+#[path = "../weights_runtime/runtime_self_check.rs"]
+pub mod runtime_self_check;
+#[path = "../verify_gate/wiring_audit.rs"]
+pub mod wiring_audit;
+#[path = "../verify_gate/smoke_runner.rs"]
+pub mod smoke_runner;

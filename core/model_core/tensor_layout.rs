@@ -161,3 +161,193 @@ pub fn validate_layout_budget(
 
     Ok(total_bytes)
 }
+
+/// Storage ownership is explicit for inference, independently of the legacy shard format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryTier {
+    FrozenRom,
+    ScratchArena,
+    KvRing,
+}
+
+pub const SIMD_ALIGNMENT: u64 = 64;
+
+pub trait RamAccounted {
+    fn memory_tier(&self) -> MemoryTier;
+    fn resident_bytes(&self) -> Result<u64, LayoutError>;
+}
+
+/// Checked budget ledger. A reservation failure leaves its balances unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct RamBudget {
+    limit: u64,
+    charged: [u64; 3],
+}
+
+impl RamBudget {
+    pub fn from_mib(max_ram_mb: u32) -> Self {
+        Self {
+            limit: u64::from(max_ram_mb) * 1024 * 1024,
+            charged: [0; 3],
+        }
+    }
+
+    pub fn reserve(&mut self, allocation: &impl RamAccounted) -> Result<(), LayoutError> {
+        self.reserve_bytes(allocation.memory_tier(), allocation.resident_bytes()?)
+    }
+
+    pub fn reserve_bytes(&mut self, tier: MemoryTier, bytes: u64) -> Result<(), LayoutError> {
+        if bytes > self.available() {
+            return Err(LayoutError::RamBudgetExceeded);
+        }
+        let index = match tier {
+            MemoryTier::FrozenRom => 0,
+            MemoryTier::ScratchArena => 1,
+            MemoryTier::KvRing => 2,
+        };
+        self.charged[index] += bytes;
+        Ok(())
+    }
+
+    pub fn available(self) -> u64 {
+        self.limit - self.charged.into_iter().sum::<u64>()
+    }
+}
+
+impl RamAccounted for ModelTensorLayout {
+    fn memory_tier(&self) -> MemoryTier {
+        MemoryTier::FrozenRom
+    }
+    fn resident_bytes(&self) -> Result<u64, LayoutError> {
+        self.total_weight_bytes()
+            .ok_or(LayoutError::RangeOverflowOrOutOfBounds)
+    }
+}
+
+/// Explicit stride descriptor for aligned views. Strides are expressed in bytes;
+/// the innermost dimension is expressed in storage units (e.g. quantized blocks).
+pub struct TensorViewLayout<'a> {
+    pub tier: MemoryTier,
+    pub shape: &'a [usize],
+    pub byte_strides: &'a [u64],
+    pub unit_bytes: u64,
+    pub byte_offset: u64,
+    pub read_only: bool,
+}
+
+impl TensorViewLayout<'_> {
+    pub fn validate(&self, arena_bytes: u64) -> Result<(), LayoutError> {
+        if self.byte_offset % SIMD_ALIGNMENT != 0 {
+            return Err(LayoutError::UnalignedOffset);
+        }
+        if self.tier == MemoryTier::FrozenRom && !self.read_only {
+            return Err(LayoutError::MutableTensorRejected);
+        }
+        if self.shape.is_empty()
+            || self.shape.len() != self.byte_strides.len()
+            || self.unit_bytes == 0
+            || self.shape.contains(&0)
+        {
+            return Err(LayoutError::InvalidDimensions);
+        }
+        let span = self.shape.iter().zip(self.byte_strides).rev().try_fold(
+            self.unit_bytes,
+            |span, (&len, &stride)| {
+                if stride < span || stride % self.unit_bytes != 0 {
+                    return Err(LayoutError::InvalidDimensions);
+                }
+                let steps =
+                    u64::try_from(len - 1).map_err(|_| LayoutError::RangeOverflowOrOutOfBounds)?;
+                stride
+                    .checked_mul(steps)
+                    .and_then(|n| n.checked_add(span))
+                    .ok_or(LayoutError::RangeOverflowOrOutOfBounds)
+            },
+        )?;
+        if self
+            .byte_offset
+            .checked_add(span)
+            .is_none_or(|end| end > arena_bytes)
+        {
+            return Err(LayoutError::RangeOverflowOrOutOfBounds);
+        }
+        Ok(())
+    }
+}
+
+/// Stricter inference contract: validate storage alignment, layer indices and
+/// minimum dense/quantized byte coverage without changing the older disk schema.
+pub fn validate_inference_layout(
+    layout: &ModelTensorLayout,
+    max_ram_mb: u32,
+) -> Result<(), LayoutError> {
+    validate_layout_budget(layout, max_ram_mb, 0)?;
+    for shard in &layout.shards {
+        for tensor in &shard.tensors {
+            if tensor.alignment_bytes < SIMD_ALIGNMENT {
+                return Err(LayoutError::InvalidAlignment);
+            }
+            if tensor.layer_index >= layout.num_layers
+                || tensor.shape.is_empty()
+                || tensor.shape.contains(&0)
+            {
+                return Err(LayoutError::InvalidDimensions);
+            }
+            let quant = !matches!(
+                tensor.dtype,
+                TensorDType::F32 | TensorDType::F16 | TensorDType::BF16
+            );
+            let unit = if quant {
+                tensor.dtype.bytes_per_32_elements()
+            } else {
+                tensor.dtype.bytes_per_32_elements() / 32
+            };
+            let (inner, outer) = tensor
+                .shape
+                .split_last()
+                .ok_or(LayoutError::InvalidDimensions)?;
+            let inner = if quant { inner.div_ceil(32) } else { *inner };
+            let required = outer.iter().try_fold(
+                u64::try_from(inner)
+                    .ok()
+                    .and_then(|n| n.checked_mul(unit))
+                    .ok_or(LayoutError::RangeOverflowOrOutOfBounds)?,
+                |n, &dim| {
+                    u64::try_from(dim)
+                        .ok()
+                        .and_then(|d| n.checked_mul(d))
+                        .ok_or(LayoutError::RangeOverflowOrOutOfBounds)
+                },
+            )?;
+            if tensor.byte_len < required {
+                return Err(LayoutError::RangeOverflowOrOutOfBounds);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+    #[test]
+    fn strided_views_reject_overlap_overflow_and_writable_rom() {
+        let mut view = TensorViewLayout {
+            tier: MemoryTier::FrozenRom,
+            shape: &[2, 4],
+            byte_strides: &[64, 4],
+            unit_bytes: 4,
+            byte_offset: 64,
+            read_only: true,
+        };
+        assert_eq!(view.validate(144), Ok(()));
+        assert_eq!(
+            view.validate(143),
+            Err(LayoutError::RangeOverflowOrOutOfBounds)
+        );
+        view.byte_strides = &[8, 4];
+        assert_eq!(view.validate(144), Err(LayoutError::InvalidDimensions));
+        view.read_only = false;
+        assert_eq!(view.validate(144), Err(LayoutError::MutableTensorRejected));
+    }
+}
