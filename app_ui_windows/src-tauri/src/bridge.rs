@@ -10,13 +10,17 @@ use std::{
 };
 use tauri::Manager;
 use winengine_core::{
+    action_executor::{execute_intent_detailed, ActionExecutionContext},
     batch_applier::{BatchStatus, PendingBatch},
     batch_planner_hook::PlanBudget,
+    chat_bridge::{sanitize_assistant_reply, scoped_conversational_reply},
     compiler_driver::{BatchCheckStatus, BatchDiagnostic, CompilerDriver},
     engine_runner::{
-        finish_approved_code_edit, run_chat_generation, run_scoped_batch_generation,
-        BatchDraftScope, RunnerControlSignal,
+        collect_workspace_file_summary, finish_approved_code_edit, prepare_turn_context_with_file,
+        run_chat_generation_with_file, run_scoped_batch_generation, BatchDraftScope,
+        RunnerControlSignal,
     },
+    intent_router::{parse_user_intent, IntentContext, UserIntent},
     path_guard::PathGuard,
     runtime_self_check::{readiness_check, EmbeddedRuntime, Readiness},
     sampling_engine::SamplingConfig,
@@ -187,6 +191,41 @@ pub fn runtime_readiness(state: tauri::State<HostState>) -> Readiness {
     readiness
 }
 
+#[derive(Serialize)]
+pub struct ReleaseReadinessSummary {
+    ready: bool,
+    notice: String,
+}
+
+#[tauri::command]
+pub fn release_readiness_summary(state: tauri::State<HostState>) -> ReleaseReadinessSummary {
+    let guard = state.guard();
+    let lang = active(&state.workspace_root, &guard)
+        .map(|(_, lang)| lang)
+        .unwrap_or_default();
+    let e = state.engine.lock().unwrap();
+    let readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
+    let pre_release_ok = state.gate_passed
+        && winengine_core::wiring_audit::run_pre_release_checks_with_root(
+            &guard,
+            &state.workspace_root,
+        );
+    let ready = pre_release_ok && readiness.ready;
+    let notice = if !pre_release_ok {
+        "Release checks need attention."
+    } else if readiness.ready {
+        "Windows build ready"
+    } else if e.power == Power::Off {
+        "Build checks passed · Engine off"
+    } else {
+        readiness.message
+    };
+    ReleaseReadinessSummary {
+        ready,
+        notice: notice.to_owned(),
+    }
+}
+
 #[tauri::command]
 pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -334,14 +373,32 @@ pub fn workspace_action(
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatReply {
     ok: bool,
     reply: String,
+    affected_files: Vec<String>,
+    has_diff: bool,
 }
 fn chat(ok: bool, reply: impl Into<String>) -> ChatReply {
     ChatReply {
         ok,
         reply: reply.into(),
+        affected_files: Vec::new(),
+        has_diff: false,
+    }
+}
+fn chat_action(
+    ok: bool,
+    reply: impl Into<String>,
+    affected_files: Vec<String>,
+    has_diff: bool,
+) -> ChatReply {
+    ChatReply {
+        ok,
+        reply: reply.into(),
+        affected_files,
+        has_diff,
     }
 }
 
@@ -355,7 +412,9 @@ pub async fn handle_chat_message(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<HostState>();
         let prompt = prompt.trim();
-        if prompt.is_empty() || prompt.len() > 16 * 1024 { return Ok(chat(false, "Enter a message up to 16 KB.")); }
+        if prompt.is_empty() || prompt.len() > 16 * 1024 {
+            return Ok(chat(false, "Enter a message up to 16 KB."));
+        }
         let _busy = state.acquire()?;
         let guard = state.guard();
         let root = &state.workspace_root;
@@ -364,7 +423,14 @@ pub async fn handle_chat_message(
             let mut e = state.engine.lock().unwrap();
             let readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
             if e.power != Power::Running || !readiness.ready {
-                return Ok(chat(false, if e.power == Power::Paused { "Resume the engine to send a message." } else { readiness.message }));
+                return Ok(chat(
+                    false,
+                    if e.power == Power::Paused {
+                        "Resume the engine to send a message."
+                    } else {
+                        readiness.message
+                    },
+                ));
             }
             let model = Arc::clone(e.model.as_ref().ok_or("Turn on the engine first.")?);
             if let Some(index) = e.cancelled.iter().position(|&id| id == request_id) {
@@ -372,25 +438,34 @@ pub async fn handle_chat_message(
                 return Ok(chat(false, "Chat was cancelled."));
             }
             e.turn = Some(request_id);
-            let budget = PlanBudget { max_ram_mb: e.cap_mb, used_ram_mb: model.used_mb(),
-                max_files: winengine_core::edit_plan::DEFAULT_MAX_FILES };
+            let budget = PlanBudget {
+                max_ram_mb: e.cap_mb,
+                used_ram_mb: model.used_mb(),
+                max_files: winengine_core::edit_plan::DEFAULT_MAX_FILES,
+            };
             (model, e.epoch, budget)
         };
         struct Turn<'a>(&'a Mutex<Engine>, u32);
         impl Drop for Turn<'_> {
             fn drop(&mut self) {
                 let mut e = self.0.lock().unwrap();
-                if e.turn == Some(self.1) { e.turn = None; }
+                if e.turn == Some(self.1) {
+                    e.turn = None;
+                }
             }
         }
         let _turn = Turn(&state.engine, request_id);
         let poll = || {
             let e = state.engine.lock().unwrap();
-            if e.turn != Some(request_id) { return RunnerControlSignal::Cancel; }
+            if e.turn != Some(request_id) {
+                return RunnerControlSignal::Cancel;
+            }
             match e.power {
                 Power::Off => RunnerControlSignal::Shutdown,
                 Power::Paused => RunnerControlSignal::Pause,
-                Power::Running if e.epoch == epoch && e.cap_mb >= budget.max_ram_mb => RunnerControlSignal::Continue,
+                Power::Running if e.epoch == epoch && e.cap_mb >= budget.max_ram_mb => {
+                    RunnerControlSignal::Continue
+                }
                 _ => RunnerControlSignal::Cancel,
             }
         };
@@ -402,44 +477,222 @@ pub async fn handle_chat_message(
             winengine_core::edit_plan::checked_target(&guard, root, &managed, path)
                 .map_err(|_| "The selected file is restricted or unavailable.")?;
         }
-        let sampling = SamplingConfig { stop_tokens: model.vocab.stop_ids.clone(), max_new_tokens: 192, ..Default::default() };
+
+        let workspace_files = collect_workspace_file_summary(&guard, root, &workspace);
+        let intent = match parse_user_intent(
+            prompt,
+            &IntentContext {
+                guard: &guard,
+                workspace_root: Some(root),
+                workspace_id: &workspace,
+                active_file: file,
+                workspace_files: &workspace_files,
+            },
+        ) {
+            Ok(intent) => intent,
+            Err(reject) => {
+                return Ok(chat(
+                    false,
+                    sanitize_assistant_reply(&reject.user_message()),
+                ));
+            }
+        };
+
+        let sampling = SamplingConfig {
+            stop_tokens: model.vocab.stop_ids.clone(),
+            max_new_tokens: 192,
+            ..Default::default()
+        };
         let weights_path = model.weights.path().to_string_lossy();
-        if let Some(rest) = prompt.strip_prefix("/batch ") {
+        let dirty_files = state.workspace.lock().unwrap().dirty_relative_paths(&workspace);
+
+        if let UserIntent::EditBatch { goal } = &intent {
             if state.pending_batch.lock().unwrap().is_some() {
                 return Ok(chat(false, "Apply or cancel the pending batch first."));
             }
-            let Some((names, task)) = rest.split_once('\n') else {
-                return Ok(chat(false, "Put the workspace file names on the first line and the edit request on the next."));
-            };
-            let task = task.trim();
-            let names: Vec<_> = names.split_whitespace().take(budget.max_files + 1)
-                .map(|name| (name.to_owned(), vec![])).collect();
-            if task.is_empty() { return Ok(chat(false, "Describe the requested edits on the next line.")); }
-            let plan = BatchDraftScope::capture(&guard, root, &workspace, names, budget, &poll)
-                .and_then(|scope| run_scoped_batch_generation(&guard, root, &scope, &lang, model.weights.layout(),
-                    &model.vocab.tokenizer, &model.weights.block(), model.weights.projection(), task,
-                    model.context_tokens, budget, &sampling, &weights_path, &poll));
-            let published = plan.ok().is_some_and(|batch| state.publish(batch, epoch, request_id));
-            return Ok(if published { chat(true, "Review the affected files before applying the batch.") }
-                else { chat(false, "Could not prepare a valid batch for these files.") });
+            if let Some(rest) = goal.strip_prefix("/batch ") {
+                let Some((names, task)) = rest.split_once('\n') else {
+                    return Ok(chat(
+                        false,
+                        "Put the workspace file names on the first line and the edit request on the next.",
+                    ));
+                };
+                let task = task.trim();
+                let names: Vec<_> = names
+                    .split_whitespace()
+                    .take(budget.max_files + 1)
+                    .map(|name| (name.to_owned(), vec![]))
+                    .collect();
+                if task.is_empty() {
+                    return Ok(chat(false, "Describe the requested edits on the next line."));
+                }
+                let plan = BatchDraftScope::capture(&guard, root, &workspace, names, budget, &poll)
+                    .and_then(|scope| {
+                        run_scoped_batch_generation(
+                            &guard,
+                            root,
+                            &scope,
+                            &lang,
+                            model.weights.layout(),
+                            &model.vocab.tokenizer,
+                            &model.weights.block(),
+                            model.weights.projection(),
+                            task,
+                            model.context_tokens,
+                            budget,
+                            &sampling,
+                            &weights_path,
+                            &poll,
+                        )
+                    });
+                if let Ok(batch) = plan {
+                    let affected: Vec<String> = batch.paths().map(str::to_owned).collect();
+                    if state.publish(batch, epoch, request_id) {
+                        return Ok(chat_action(
+                            true,
+                            "Review the affected files before applying the batch.",
+                            affected,
+                            true,
+                        ));
+                    }
+                }
+                return Ok(chat(
+                    false,
+                    "Could not prepare a valid batch for these files.",
+                ));
+            }
+
+            let exec = execute_intent_detailed(
+                &intent,
+                &ActionExecutionContext {
+                    guard: &guard,
+                    root,
+                    workspace: &workspace,
+                    active_lang: &lang,
+                    active_file: file,
+                    dirty_files: &dirty_files,
+                    budget,
+                    proposed_content: None,
+                },
+                prompt,
+            );
+            return Ok(match exec {
+                Ok(mut outcome) => {
+                    if let Some(batch) = outcome.pending_batch.take() {
+                        if !state.publish(batch, epoch, request_id) {
+                            return Ok(chat(
+                                false,
+                                "Could not stage this batch while another operation is pending.",
+                            ));
+                        }
+                    }
+                    let clean_reply = sanitize_assistant_reply(&outcome.result.reply);
+                    chat_action(
+                        true,
+                        clean_reply,
+                        outcome.result.affected_files,
+                        outcome.result.has_diff,
+                    )
+                }
+                Err(msg) => chat(false, sanitize_assistant_reply(&msg)),
+            });
         }
+
+        if !matches!(intent, UserIntent::AnswerOnly) {
+            let exec = execute_intent_detailed(
+                &intent,
+                &ActionExecutionContext {
+                    guard: &guard,
+                    root,
+                    workspace: &workspace,
+                    active_lang: &lang,
+                    active_file: file,
+                    dirty_files: &dirty_files,
+                    budget,
+                    proposed_content: None,
+                },
+                prompt,
+            );
+            return Ok(match exec {
+                Ok(outcome) => {
+                    if !outcome.modified_contents.is_empty() {
+                        let mut ws = state.workspace.lock().unwrap();
+                        for (full_path, before, after) in outcome.modified_contents {
+                            ws.record_diff(full_path, before, after);
+                        }
+                    }
+                    let clean_reply = sanitize_assistant_reply(&outcome.result.reply);
+                    if let Ok((mut memory, _)) = prepare_turn_context_with_file(
+                        &guard,
+                        root,
+                        &workspace,
+                        &lang,
+                        file,
+                        prompt,
+                    ) {
+                        memory.remember_fact(&guard, root, "language", &lang);
+                        memory.record_turn(&guard, root, prompt, &clean_reply);
+                        let _ = memory.save(&guard, root, &workspace);
+                    }
+                    chat_action(
+                        true,
+                        clean_reply,
+                        outcome.result.affected_files,
+                        outcome.result.has_diff,
+                    )
+                }
+                Err(msg) => chat(false, sanitize_assistant_reply(&msg)),
+            });
+        }
+
         let diagnostics = std::mem::take(&mut *state.diagnostics.lock().unwrap());
-        let failed = diagnostics.iter().filter(|d| d.status != BatchCheckStatus::Passed).count();
+        let failed = diagnostics
+            .iter()
+            .filter(|d| d.status != BatchCheckStatus::Passed)
+            .count();
         let mut request = prompt.to_owned();
-        if let Some(path) = file { request.push_str(&format!("\nActive project file: {path}")); }
-        if !diagnostics.is_empty() {
-            request.push_str(&format!("\nPrevious batch checks: {} passed; {} not passed.",
-                diagnostics.len() - failed, failed));
+        if let Some(path) = file {
+            request.push_str(&format!("\nActive project file: {path}"));
         }
-        let result = run_chat_generation(&guard, root, &workspace, &lang, model.weights.layout(),
-            &model.vocab.tokenizer, &model.weights.block(), model.weights.projection(), &request,
-            model.context_tokens, model.inference_ram_mb(budget.max_ram_mb), &sampling, &weights_path, poll, None);
+        if !diagnostics.is_empty() {
+            request.push_str(&format!(
+                "\nPrevious batch checks: {} passed; {} not passed.",
+                diagnostics.len() - failed,
+                failed
+            ));
+        }
+        let result = run_chat_generation_with_file(
+            &guard,
+            root,
+            &workspace,
+            &lang,
+            file,
+            model.weights.layout(),
+            &model.vocab.tokenizer,
+            &model.weights.block(),
+            model.weights.projection(),
+            &request,
+            model.context_tokens,
+            model.inference_ram_mb(budget.max_ram_mb),
+            &sampling,
+            &weights_path,
+            poll,
+            None,
+        );
         Ok(match result {
-            Ok(result) if result.ok && !result.text.trim().is_empty() => chat(true, result.text),
-            Ok(result) => chat(false, result.user_notice),
+            Ok(result) if result.ok && !result.text.trim().is_empty() => {
+                chat(true, sanitize_assistant_reply(&result.text))
+            }
+            Ok(result) if result.ok => chat(
+                true,
+                scoped_conversational_reply(prompt, file, &lang, &workspace_files),
+            ),
+            Ok(result) => chat(false, sanitize_assistant_reply(&result.user_notice)),
             Err(_) => chat(false, "Could not complete the local chat turn."),
         })
-    }).await.map_err(|_| "Could not complete the local chat turn.".to_owned())?
+    })
+    .await
+    .map_err(|_| "Could not complete the local chat turn.".to_owned())?
 }
 
 #[tauri::command]

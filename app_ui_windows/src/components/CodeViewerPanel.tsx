@@ -35,14 +35,14 @@ export function CodeViewerPanel({
   const isDirty = activeTab?.kind === 'file' && activeTab.editable && activeTab.draft !== activeTab.content;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#18181b]">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#18181b]">
       <div
         role="tablist"
         aria-label="Open editor tabs"
-        className="flex h-9 shrink-0 items-center overflow-x-auto border-b border-zinc-800 bg-[#1c1d21]"
+        className="flex h-9 min-w-0 shrink-0 items-center overflow-x-auto border-b border-zinc-800 bg-[#1c1d21]"
       >
         {tabs.length === 0 ? (
-          <span className="px-4 text-xs text-zinc-500">No open files</span>
+          <span className="truncate px-4 text-xs text-zinc-500">No open files</span>
         ) : (
           tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
@@ -50,7 +50,7 @@ export function CodeViewerPanel({
             return (
               <div
                 key={tab.id}
-                className={`flex h-full items-center border-r border-zinc-800 px-3 text-xs whitespace-nowrap shrink-0 transition-colors ${
+                className={`flex h-full min-w-0 max-w-48 shrink-0 items-center border-r border-zinc-800 px-3 text-xs whitespace-nowrap transition-colors ${
                   isActive
                     ? 'bg-[#18181b] text-zinc-100'
                     : 'text-zinc-400 hover:bg-zinc-800/40 hover:text-zinc-200'
@@ -61,11 +61,11 @@ export function CodeViewerPanel({
                   role="tab"
                   aria-selected={isActive}
                   onClick={() => onSelectTab(tab.id)}
-                  className="pr-2"
+                  className="flex min-w-0 items-center pr-2"
                 >
-                  {tab.label}
+                  <span className="truncate">{tab.label}</span>
                   {dirty ? (
-                    <span className="ml-1.5 text-amber-400" aria-label="unsaved changes">
+                    <span className="ml-1.5 shrink-0 text-amber-400" aria-label="unsaved changes">
                       •
                     </span>
                   ) : null}
@@ -74,7 +74,7 @@ export function CodeViewerPanel({
                   type="button"
                   aria-label={`Close ${tab.label}`}
                   onClick={() => onCloseTab(tab.id)}
-                  className="text-zinc-500 hover:text-zinc-200"
+                  className="shrink-0 text-zinc-500 hover:text-zinc-200"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
                 </button>
@@ -102,9 +102,9 @@ export function CodeViewerPanel({
         )}
 
         {activeTab?.kind === 'file' && (
-          <div className="flex h-full flex-col min-h-0">
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-[#1c1d21] px-4 py-1.5 text-xs">
-              <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-full min-h-0 min-w-0 flex-col">
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#1c1d21] px-4 py-1.5 text-xs">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="truncate font-mono text-zinc-300">{activeTab.path}</span>
                 {isDirty && (
                   <span className="shrink-0 text-[11px] text-amber-400">Unsaved</span>
@@ -137,7 +137,7 @@ export function CodeViewerPanel({
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-auto">
+            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-auto">
               <div className="flex min-h-full min-w-max font-mono text-xs leading-6">
                 <div
                   aria-hidden="true"
@@ -187,7 +187,7 @@ export function CodeViewerPanel({
                   Rollback
                 </button>
               </div>
-              <div className="min-h-0 flex-1 overflow-auto font-mono text-xs leading-6">
+              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-auto font-mono text-xs leading-6">
                 <div className="min-w-max">
                   {diff.lines.map((line, idx) => (
                     <div

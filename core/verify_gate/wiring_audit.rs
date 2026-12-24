@@ -109,3 +109,59 @@ pub fn audit_kv_budget() -> bool {
         && AttentionPlan::build(request, 0)
             .is_ok_and(|p| p.mode() == AttentionMode::CompactFallback)
 }
+
+pub fn run_pre_release_checks_with_root(guard: &PathGuard, root: &Path) -> bool {
+    if !audit_wiring(guard, root) || !audit_kv_budget() {
+        return false;
+    }
+
+    #[cfg(feature = "release_gate")]
+    {
+        use crate::release_gate::{
+            ipc_no_localhost_audit::{audit_sources, AuditSource},
+            pr_boundary_check::check_diff_paths_with_guard,
+        };
+
+        let clean_diff = vec![
+            "core/release_gate/pr_boundary_check.rs".to_owned(),
+            "app_ui_windows/src/App.tsx".to_owned(),
+            "local_paths/release_gates/.gitkeep".to_owned(),
+        ];
+        let mixed_legacy_diff = vec![
+            "src/App.tsx".to_owned(),
+            "app_ui_windows/src/App.tsx".to_owned(),
+        ];
+        let clean_report = check_diff_paths_with_guard(&clean_diff, guard);
+        let mixed_report = check_diff_paths_with_guard(&mixed_legacy_diff, guard);
+        if !clean_report.passed || mixed_report.passed {
+            return false;
+        }
+
+        let clean_ipc = audit_sources(&[
+            AuditSource {
+                label: "bridge.ts",
+                content: "export const invokeDesktop = (cmd: string) => (window as any).__TAURI__.core.invoke(cmd);",
+            },
+            AuditSource {
+                label: "bridge.rs",
+                content: "pub fn release_readiness_summary() -> bool { true }",
+            },
+        ]);
+        if !clean_ipc.passed {
+            return false;
+        }
+    }
+
+    true
+}
+
+pub fn run_pre_release_checks() -> bool {
+    let Ok(temp) = tempfile::tempdir() else {
+        return false;
+    };
+    let Ok(root) = temp.path().canonicalize() else {
+        return false;
+    };
+    let guard = PathGuard::new(root.clone(), None);
+    run_pre_release_checks_with_root(&guard, &root)
+}

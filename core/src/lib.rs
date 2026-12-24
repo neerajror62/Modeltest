@@ -1,4 +1,4 @@
-//! `winengine-core`: Local-first, low-RAM modular AI coding engine (Phases 0–14, 16–21).
+//! `winengine-core`: Local-first, low-RAM modular AI coding engine (Phases 0–28).
 //! Strictly Rust with zero TypeScript inside `core/`.
 
 #[path = "../security/path_guard.rs"]
@@ -167,6 +167,18 @@ pub mod lang_rulebook;
 pub mod compiler_driver;
 #[path = "../model_core/fusion_kernels.rs"]
 pub mod fusion_kernels;
+#[path = "../model_core/intent_router.rs"]
+pub mod intent_router;
+#[path = "../model_core/action_executor.rs"]
+pub mod action_executor;
+#[path = "../model_core/language_detector.rs"]
+pub mod language_detector;
+#[path = "../model_core/folder_workflow_scanner.rs"]
+pub mod folder_workflow_scanner;
+#[path = "../model_core/plan_first_planner.rs"]
+pub mod plan_first_planner;
+#[path = "../model_core/hindi_locale.rs"]
+pub mod hindi_locale;
 
 #[path = "../batch_edit/edit_plan.rs"]
 pub mod edit_plan;
@@ -188,13 +200,27 @@ pub mod speculative_verifier;
 #[path = "../model_core/model_telemetry_sink.rs"]
 pub(crate) mod model_telemetry_sink;
 
+#[cfg(feature = "weights_runtime")]
 #[path = "../weights_runtime/weight_loader.rs"]
 pub mod weight_loader;
+#[cfg(feature = "weights_runtime")]
 #[path = "../weights_runtime/vocab_bridge.rs"]
 pub mod vocab_bridge;
+#[cfg(feature = "weights_runtime")]
 #[path = "../weights_runtime/runtime_self_check.rs"]
 pub mod runtime_self_check;
+#[cfg(feature = "verify_gate")]
 #[path = "../verify_gate/wiring_audit.rs"]
 pub mod wiring_audit;
+#[cfg(feature = "verify_gate")]
 #[path = "../verify_gate/smoke_runner.rs"]
 pub mod smoke_runner;
+
+#[cfg(feature = "release_gate")]
+#[path = "../release_gate"]
+pub mod release_gate {
+    #[path = "pr_boundary_check.rs"]
+    pub mod pr_boundary_check;
+    #[path = "ipc_no_localhost_audit.rs"]
+    pub mod ipc_no_localhost_audit;
+}

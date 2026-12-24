@@ -667,6 +667,95 @@ fn control_stop(control: RunnerControlSignal) -> Option<GenerationStopReason> {
     }
 }
 
+/// Collects a bounded, sorted summary of project-relative files in the active workspace.
+pub fn collect_workspace_file_summary(
+    guard: &PathGuard,
+    root: &std::path::Path,
+    workspace: &str,
+) -> Vec<String> {
+    const MAX_FILES: usize = 32;
+    const MAX_DEPTH: usize = 8;
+    let Ok(ws_root) = crate::edit_plan::managed_workspace(guard, root, workspace) else {
+        return Vec::new();
+    };
+    let mut stack = vec![(ws_root.clone(), 0usize)];
+    let mut files = Vec::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || files.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if files.len() >= MAX_FILES {
+                break;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(rel) = path
+                .strip_prefix(&ws_root)
+                .ok()
+                .and_then(std::path::Path::to_str)
+                .map(|s| s.replace('\\', "/"))
+            else {
+                continue;
+            };
+            if !crate::edit_plan::is_project_relative(&rel) {
+                continue;
+            }
+            if kind.is_dir() {
+                if path.canonicalize().ok().as_ref() == Some(&path)
+                    && guard.check_path(&path.to_string_lossy()).allowed
+                {
+                    stack.push((path, depth + 1));
+                }
+            } else if kind.is_file()
+                && crate::edit_plan::checked_target(guard, root, &ws_root, &rel).is_ok()
+                && crate::redactor::redact_text(&rel, guard.restricted_paths(), root).redacted == rel
+            {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Reads a bounded, redacted excerpt of the currently open workspace file.
+pub fn read_open_file_excerpt(
+    guard: &PathGuard,
+    root: &std::path::Path,
+    workspace: &str,
+    active_file: &str,
+) -> Option<(String, String)> {
+    const MAX_EXCERPT_LINES: usize = 60;
+    const MAX_EXCERPT_CHARS: usize = 4096;
+    let trimmed = active_file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = format!("local_paths/workspaces/{workspace}/");
+    let rel = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
+    let ws_root = crate::edit_plan::managed_workspace(guard, root, workspace).ok()?;
+    let target = crate::edit_plan::checked_target(guard, root, &ws_root, rel).ok()?;
+    let content = crate::edit_plan::read_text(&target, crate::edit_plan::MAX_FILE_BYTES).ok()?;
+    let redacted = crate::redactor::redact_text(&content, guard.restricted_paths(), root).redacted;
+    let excerpt = redacted
+        .lines()
+        .take(MAX_EXCERPT_LINES)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(MAX_EXCERPT_CHARS)
+        .collect::<String>();
+    Some((rel.to_owned(), excerpt))
+}
+
 /// Prepares model input for a turn; memory and rulebooks are data, never executable instructions.
 pub fn prepare_turn_context(
     guard: &PathGuard,
@@ -675,7 +764,21 @@ pub fn prepare_turn_context(
     language: &str,
     prompt: &str,
 ) -> Result<(crate::memory_ledger::MemoryLedger, String), String> {
-    let (memory, context, _) = prepare_turn_inputs(guard, root, workspace, language, prompt)?;
+    prepare_turn_context_with_file(guard, root, workspace, language, None, prompt)
+}
+
+/// Prepares workspace-grounded model input including workspace file summary, open file excerpt,
+/// and bounded `memory_ledger` turns.
+pub fn prepare_turn_context_with_file(
+    guard: &PathGuard,
+    root: &std::path::Path,
+    workspace: &str,
+    language: &str,
+    active_file: Option<&str>,
+    prompt: &str,
+) -> Result<(crate::memory_ledger::MemoryLedger, String), String> {
+    let (memory, context, _) =
+        prepare_turn_inputs(guard, root, workspace, language, active_file, prompt)?;
     Ok((memory, context))
 }
 
@@ -684,6 +787,7 @@ fn prepare_turn_inputs(
     root: &std::path::Path,
     workspace: &str,
     language: &str,
+    active_file: Option<&str>,
     prompt: &str,
 ) -> Result<
     (
@@ -695,14 +799,121 @@ fn prepare_turn_inputs(
 > {
     let memory = crate::memory_ledger::MemoryLedger::load(guard, root, workspace)?;
     let rules = crate::lang_rulebook::LanguageRulebook::load(guard, language)?;
+    let workspace_files = collect_workspace_file_summary(guard, root, workspace);
+    let open_excerpt = active_file.and_then(|path| read_open_file_excerpt(guard, root, workspace, path));
+    let workflow_hint = crate::lang_rulebook::compact_workflow_context(active_file, &[]);
+    let folder_workflow = crate::folder_workflow_scanner::scan_workspace_workflow(guard, root, workspace).ok();
+    let coding_rules = active_file.map(crate::language_detector::compact_rules_summary);
+    let locale = crate::hindi_locale::detect_locale(prompt);
     let clean = crate::redactor::redact_text(prompt, guard.restricted_paths(), root).redacted;
     let context = format!(
-        "Chat history (JSON): {}\nLanguage reference (JSON): {}\nUser message (JSON): {}",
+        "Workspace files (JSON): {}\nProject workflow (JSON): {}\nActive file (JSON): {}\nFile role (JSON): {}\nActive coding rules (JSON): {}\nReply locale (JSON): {}\nChat history (JSON): {}\nLanguage reference (JSON): {}\nUser message (JSON): {}",
+        serde_json::to_string(&workspace_files).map_err(|_| "Workspace summary encoding failed.")?,
+        serde_json::to_string(&folder_workflow).map_err(|_| "Folder workflow encoding failed.")?,
+        serde_json::to_string(&open_excerpt).map_err(|_| "Active file encoding failed.")?,
+        serde_json::to_string(&workflow_hint).map_err(|_| "Workflow hint encoding failed.")?,
+        serde_json::to_string(&coding_rules).map_err(|_| "Coding rules encoding failed.")?,
+        serde_json::to_string(&locale).map_err(|_| "Locale encoding failed.")?,
         memory.context_json(),
         serde_json::to_string(&rules).map_err(|_| "Rulebook encoding failed.")?,
         serde_json::to_string(&clean).map_err(|_| "Message encoding failed.")?
     );
     Ok((memory, context, rules))
+}
+
+/// Runs Phase 28 plan-first preparation before any generation, batch, or file mutation,
+/// enforcing `Pause`, `Shutdown`, `Cancel`, and `Max RAM` bounds.
+pub fn prepare_plan_first_turn(
+    guard: &PathGuard,
+    root: &std::path::Path,
+    workspace: &str,
+    active_file: Option<&str>,
+    prompt: &str,
+    used_ram_mb: u32,
+    max_ram_mb: u32,
+    mut poll_control: impl FnMut() -> RunnerControlSignal,
+) -> crate::plan_first_planner::ExecutionPlan {
+    use crate::hindi_locale::{normalize_for_intent_routing, detect_locale};
+    use crate::intent_router::{parse_user_intent, IntentContext, IntentReject};
+    use crate::plan_first_planner::{build_execution_plan, is_plan_only_request, strip_plan_prefix, ExecutionPlan};
+
+    let plan_only = is_plan_only_request(prompt);
+    match poll_control() {
+        RunnerControlSignal::Continue => {}
+        RunnerControlSignal::Pause => {
+            return ExecutionPlan {
+                goal: strip_plan_prefix(prompt).to_owned(),
+                intent_kind: "blocked".to_owned(),
+                detected_languages: Vec::new(),
+                target_files: Vec::new(),
+                steps: Vec::new(),
+                requires_backup: false,
+                plan_only,
+                blocked_reason: Some("Resume the engine to send a message.".to_owned()),
+            };
+        }
+        RunnerControlSignal::Shutdown => {
+            return ExecutionPlan {
+                goal: strip_plan_prefix(prompt).to_owned(),
+                intent_kind: "blocked".to_owned(),
+                detected_languages: Vec::new(),
+                target_files: Vec::new(),
+                steps: Vec::new(),
+                requires_backup: false,
+                plan_only,
+                blocked_reason: Some("Turn on the engine first.".to_owned()),
+            };
+        }
+        RunnerControlSignal::Cancel => {
+            return ExecutionPlan {
+                goal: strip_plan_prefix(prompt).to_owned(),
+                intent_kind: "blocked".to_owned(),
+                detected_languages: Vec::new(),
+                target_files: Vec::new(),
+                steps: Vec::new(),
+                requires_backup: false,
+                plan_only,
+                blocked_reason: Some("Operation cancelled.".to_owned()),
+            };
+        }
+    }
+
+    if max_ram_mb == 0 || used_ram_mb >= max_ram_mb {
+        return ExecutionPlan {
+            goal: strip_plan_prefix(prompt).to_owned(),
+            intent_kind: "blocked".to_owned(),
+            detected_languages: Vec::new(),
+            target_files: Vec::new(),
+            steps: Vec::new(),
+            requires_backup: false,
+            plan_only,
+            blocked_reason: Some(
+                "Memory limit reached. Raise Max RAM or close unused workspace tasks and try again."
+                    .to_owned(),
+            ),
+        };
+    }
+
+    let _ = detect_locale(prompt);
+    let workspace_files = collect_workspace_file_summary(guard, root, workspace);
+    let workflow = crate::folder_workflow_scanner::scan_workspace_workflow(guard, root, workspace).ok();
+    let stripped = strip_plan_prefix(prompt);
+    let normalized = normalize_for_intent_routing(stripped);
+    let ctx = IntentContext {
+        guard,
+        workspace_root: Some(root),
+        workspace_id: workspace,
+        active_file,
+        workspace_files: &workspace_files,
+    };
+
+    match parse_user_intent(&normalized, &ctx) {
+        Ok(intent) => build_execution_plan(prompt, Ok(&intent), active_file, workflow.as_ref()),
+        Err(reject) => {
+            let fallback = IntentReject::PathBlocked(reject.user_message());
+            build_execution_plan(prompt, Err(&fallback), active_file, workflow.as_ref())
+        }
+    }
 }
 
 /// Optional typed compiler work previously authorized by the trusted model host.
@@ -729,6 +940,49 @@ pub fn run_chat_generation<F>(
     max_ram_mb: u32,
     sampling: &SamplingConfig,
     weights_path: &str,
+    poll_control: F,
+    project_check: Option<ProjectCheck<'_>>,
+) -> Result<GenerationResult, String>
+where
+    F: FnMut() -> RunnerControlSignal,
+{
+    run_chat_generation_with_file(
+        guard,
+        root,
+        workspace,
+        language,
+        None,
+        layout,
+        tokenizer,
+        block_weights,
+        lm_head_proj,
+        prompt,
+        max_prompt_tokens,
+        max_ram_mb,
+        sampling,
+        weights_path,
+        poll_control,
+        project_check,
+    )
+}
+
+/// Generates a turn grounded in workspace files, active editor file excerpt, and `memory_ledger`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_chat_generation_with_file<F>(
+    guard: &PathGuard,
+    root: &std::path::Path,
+    workspace: &str,
+    language: &str,
+    active_file: Option<&str>,
+    layout: &ModelTensorLayout,
+    tokenizer: &TokenizerEngine,
+    block_weights: &FrozenBlockWeights<'_>,
+    lm_head_proj: &[f32],
+    prompt: &str,
+    max_prompt_tokens: usize,
+    max_ram_mb: u32,
+    sampling: &SamplingConfig,
+    weights_path: &str,
     mut poll_control: F,
     project_check: Option<ProjectCheck<'_>>,
 ) -> Result<GenerationResult, String>
@@ -736,7 +990,7 @@ where
     F: FnMut() -> RunnerControlSignal,
 {
     let (mut memory, mut context, rulebook) =
-        prepare_turn_inputs(guard, root, workspace, language, prompt)?;
+        prepare_turn_inputs(guard, root, workspace, language, active_file, prompt)?;
     let first_control = poll_control();
     if first_control == RunnerControlSignal::Continue {
         if let Some(check) = project_check {
@@ -753,6 +1007,9 @@ where
     }
     let mut initial_stop =
         (first_control != RunnerControlSignal::Continue).then_some(first_control);
+    let safe_header = active_file
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && h.len() <= 512 && !h.chars().any(char::is_control));
     // Retain the user message on tight tokenizer budgets instead of truncating it.
     let clean = crate::redactor::redact_text(prompt, guard.restricted_paths(), root).redacted;
     let input = if tokenizer.encode(&context, max_prompt_tokens, true).is_ok() {
@@ -773,6 +1030,7 @@ where
         weights_path,
         InferenceOptions {
             grammar: GrammarPolicy::from_rulebook(&rulebook),
+            active_file_header: safe_header,
             ..Default::default()
         },
         || initial_stop.take().unwrap_or_else(&mut poll_control),
@@ -1290,5 +1548,63 @@ mod pipeline_tests {
         );
         assert_eq!(result.stop_reason, GenerationStopReason::RamBudgetExceeded);
         assert!(result.text.is_empty());
+    }
+
+    #[test]
+    fn phase28_plan_first_respects_pause_ram_and_hinglish_intents() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        std::fs::create_dir_all(root.join("local_paths/workspaces/demo/src")).unwrap();
+        std::fs::write(
+            root.join("local_paths/workspaces/demo/Cargo.toml"),
+            "[package]\nname=\"demo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("local_paths/workspaces/demo/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        let guard = PathGuard::new(root.into(), None);
+
+        let paused = prepare_plan_first_turn(
+            &guard,
+            root,
+            "demo",
+            None,
+            "naya txt file banao",
+            64,
+            512,
+            || RunnerControlSignal::Pause,
+        );
+        assert!(paused.blocked_reason.is_some());
+
+        let ram_full = prepare_plan_first_turn(
+            &guard,
+            root,
+            "demo",
+            None,
+            "naya txt file banao",
+            512,
+            512,
+            || RunnerControlSignal::Continue,
+        );
+        assert!(ram_full.blocked_reason.is_some());
+
+        let planned = prepare_plan_first_turn(
+            &guard,
+            root,
+            "demo",
+            Some("src/main.rs"),
+            "plan first: naya txt file banao",
+            64,
+            512,
+            || RunnerControlSignal::Continue,
+        );
+        assert!(planned.plan_only);
+        assert!(planned.blocked_reason.is_none());
+        assert_eq!(planned.intent_kind, "create_file");
+        assert_eq!(planned.target_files, vec!["notes.txt"]);
+        assert!(planned.requires_backup);
     }
 }

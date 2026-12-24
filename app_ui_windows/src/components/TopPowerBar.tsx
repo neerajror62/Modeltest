@@ -37,7 +37,7 @@ export function TopPowerBar({ engineState, onAction }: TopPowerBarProps) {
     <div
       role="group"
       aria-label="Engine power controls"
-      className="flex items-center gap-1 rounded-md border border-zinc-700/80 bg-[#18181b] px-1.5 py-1 shrink-0"
+      className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-md border border-zinc-700/80 bg-[#18181b] px-1.5 py-1"
     >
       <span
         className={`mx-1 h-2 w-2 rounded-full shrink-0 ${dotClass}`}

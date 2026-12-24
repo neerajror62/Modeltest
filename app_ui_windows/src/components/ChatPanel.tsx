@@ -1,19 +1,47 @@
-import { Send, Square, Trash2 } from 'lucide-react';
+import { FileDiff as FileDiffIcon, Send, Square, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  affectedFiles?: string[];
+  hasDiff?: boolean;
+}
+
+export interface ChatSendResult {
+  reply: string;
+  affectedFiles?: string[];
+  hasDiff?: boolean;
 }
 
 interface ChatPanelProps {
   activeFilePath: string | null;
-  onSend: (prompt: string, signal: AbortSignal) => Promise<string>;
+  onSend: (prompt: string, signal: AbortSignal) => Promise<string | ChatSendResult>;
+  onViewChanges?: (affectedFiles: string[]) => void;
   compact?: boolean;
 }
 
-export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanelProps) {
+export function sanitizeAssistantReply(raw: string): string {
+  const cleaned = raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^\s*\[[^\]\n]*?(?:MB\s*RAM|\bRAM\b)[^\]\n]*\]\s*/gi, ''))
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return true;
+      if (/^active\s+plugins\s*:/i.test(trimmed)) return false;
+      if (/local\s+browser\s+workbench\s+mode/i.test(trimmed)) return false;
+      if (/^received\s+prompt\s*:/i.test(trimmed)) return false;
+      return true;
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return cleaned || 'Done.';
+}
+
+export function ChatPanel({ activeFilePath, onSend, onViewChanges, compact = false }: ChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [prompt, setPrompt] = useState('');
   const [pending, setPending] = useState(false);
@@ -37,11 +65,20 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
     abortRef.current = controller;
 
     try {
-      const reply = await onSend(text, controller.signal);
+      const result = await onSend(text, controller.signal);
       if (!controller.signal.aborted) {
+        const rawReply = typeof result === 'string' ? result : result.reply;
+        const affectedFiles = typeof result === 'string' ? [] : (result.affectedFiles ?? []);
+        const hasDiff = typeof result === 'string' ? false : Boolean(result.hasDiff);
         setMessages((prev) => [
           ...prev,
-          { id: `a-${Date.now()}`, role: 'assistant', text: reply },
+          {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            text: sanitizeAssistantReply(rawReply),
+            affectedFiles,
+            hasDiff,
+          },
         ]);
       }
     } catch {
@@ -76,13 +113,13 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#18181b]">
+    <div className="flex h-full min-h-0 min-w-0 flex-col bg-[#18181b]">
       <div
-        className={`flex h-10 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 ${
+        className={`flex min-h-10 min-w-0 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 py-1.5 ${
           compact ? 'px-3' : 'px-5'
         }`}
       >
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <h2
             className="text-xs font-semibold uppercase tracking-wider text-zinc-200 truncate"
             style={{ fontFamily: 'var(--font-display)' }}
@@ -90,7 +127,7 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
             Chat
           </h2>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex min-w-0 items-center gap-2 shrink-0">
           {!compact && activeFilePath && (
             <span className="hidden md:inline truncate max-w-xs text-[11px] font-mono text-zinc-400">
               {activeFilePath}
@@ -100,7 +137,7 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
             type="button"
             onClick={handleClear}
             disabled={messages.length === 0 && !pending}
-            className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40 whitespace-nowrap"
+            className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-3 w-3" aria-hidden="true" />
             Clear
@@ -108,7 +145,7 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
         </div>
       </div>
 
-      <div className={`min-h-0 flex-1 overflow-y-auto py-3 space-y-3 ${compact ? 'px-3' : 'px-5'}`}>
+      <div className={`min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-auto py-3 space-y-3 ${compact ? 'px-3' : 'px-5'}`}>
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center text-center">
             <p className="max-w-sm text-xs text-zinc-400">
@@ -116,11 +153,11 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
             </p>
           </div>
         ) : (
-          <div className="mx-auto max-w-3xl space-y-3">
+          <div className="mx-auto min-w-0 max-w-3xl space-y-3">
             {messages.map((msg) => (
               <div
                 key={msg.id}
-                className={`rounded-lg border px-4 py-3 text-xs leading-relaxed ${
+                className={`min-w-0 rounded-lg border px-4 py-3 text-xs leading-relaxed ${
                   msg.role === 'user'
                     ? 'border-zinc-700 bg-[#22242a] text-zinc-100'
                     : 'border-zinc-800 bg-[#1f2024] text-zinc-200'
@@ -129,7 +166,21 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
                 <div className="mb-1 text-[11px] font-medium text-zinc-400">
                   {msg.role === 'user' ? 'You' : 'Local Engine'}
                 </div>
-                <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.text}</div>
+                <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                  {msg.role === 'assistant' ? sanitizeAssistantReply(msg.text) : msg.text}
+                </div>
+                {msg.role === 'assistant' && msg.hasDiff && onViewChanges && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onViewChanges(msg.affectedFiles ?? [])}
+                      className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 transition-colors"
+                    >
+                      <FileDiffIcon className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                      View Changes
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -138,10 +189,10 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
 
       <form
         onSubmit={handleSubmit}
-        className={`shrink-0 border-t border-zinc-800 bg-[#1f2024] py-2.5 ${compact ? 'px-3' : 'px-5'}`}
+        className={`min-w-0 shrink-0 border-t border-zinc-800 bg-[#1f2024] py-2.5 ${compact ? 'px-3' : 'px-5'}`}
       >
-        <div className="mx-auto flex max-w-3xl items-end gap-2">
-          <div className="flex-1">
+        <div className="mx-auto flex min-w-0 max-w-3xl flex-wrap items-end gap-2">
+          <div className="min-w-0 flex-1 basis-28">
             <label htmlFor="chat-prompt-input" className="sr-only">
               Prompt
             </label>
@@ -157,7 +208,7 @@ export function ChatPanel({ activeFilePath, onSend, compact = false }: ChatPanel
                 }
               }}
               placeholder="Write a prompt for the active workspace..."
-              className="w-full resize-none rounded-md border border-zinc-700 bg-[#18181b] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+              className="w-full min-w-0 resize-none rounded-md border border-zinc-700 bg-[#18181b] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
             />
           </div>
           {pending ? (

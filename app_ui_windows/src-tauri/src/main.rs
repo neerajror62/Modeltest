@@ -17,6 +17,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bridge::get_snapshot,
             bridge::runtime_readiness,
+            bridge::release_readiness_summary,
             bridge::set_engine_power,
             bridge::set_engine_ram_cap,
             bridge::workspace_action,

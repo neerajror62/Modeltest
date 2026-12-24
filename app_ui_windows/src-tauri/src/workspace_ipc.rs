@@ -507,6 +507,24 @@ impl WorkspaceIo {
         }
     }
 
+    pub fn dirty_relative_paths(&self, workspace: &str) -> Vec<String> {
+        let prefix = format!("local_paths/workspaces/{workspace}/");
+        self.changes
+            .keys()
+            .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    }
+
+    pub fn record_diff(&mut self, path: String, before: String, after: String) {
+        if before == after {
+            return;
+        }
+        self.changes
+            .entry(path)
+            .and_modify(|entry| entry.1.clone_from(&after))
+            .or_insert((before, after));
+    }
+
     fn diff_reply(&self) -> Value {
         let diffs: Vec<_> = self.changes.iter().map(|(path,(before,after))| {
             // Keep the existing LCS builder bounded for very long editor files.

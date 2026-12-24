@@ -1,4 +1,5 @@
-/** Desktop workbench contract over embedded Tauri IPC. */
+/** Desktop workbench contract over embedded Tauri IPC with web fallback. */
+import { invokeWebHost } from './webHostStub';
 
 export interface WorkspaceSummary {
   id: string;
@@ -64,7 +65,7 @@ type DesktopInvoke = <T>(command: string, args?: Record<string, unknown>) => Pro
 
 export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const invoke = (window as Window & { __TAURI__?: { core?: { invoke: DesktopInvoke } } }).__TAURI__?.core?.invoke;
-  return invoke ? invoke<T>(command, args) : Promise.reject(new Error('Open the installed Windows workbench.'));
+  return invoke ? invoke<T>(command, args) : invokeWebHost<T>(command, args);
 }
 
 export type DesktopEntry = Omit<FileTreeNode, 'type' | 'children'> & {
@@ -79,6 +80,11 @@ export interface RuntimeReadiness {
   ram_budget_ok: boolean;
   ready: boolean;
   message: string;
+}
+
+export interface ReleaseReadinessSummary {
+  ready: boolean;
+  notice: string;
 }
 
 export interface BatchReviewSummary {
@@ -101,6 +107,7 @@ export const hostBridge = {
     invokeDesktop<{ name: string; tree: DesktopEntry[] } | null>('pick_local_folder'),
   readLocalFile: (relativePath: string) => invokeDesktop<string>('read_local_file', { relativePath }),
   getReadiness: () => invokeDesktop<RuntimeReadiness>('runtime_readiness'),
+  releaseReadinessSummary: () => invokeDesktop<ReleaseReadinessSummary>('release_readiness_summary'),
   lifecycle: (action: 'ON' | 'PAUSE' | 'RESUME' | 'SHUTDOWN') =>
     invokeDesktop<SettingsReply>('set_engine_power', { action }),
   setMaxRam: (cap: number) =>
@@ -134,7 +141,12 @@ export const hostBridge = {
     };
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      return await invokeDesktop<{ ok: boolean; reply: string }>('handle_chat_message', { requestId, prompt, activeFilePath });
+      return await invokeDesktop<{
+        ok: boolean;
+        reply: string;
+        affectedFiles: string[];
+        hasDiff: boolean;
+      }>('handle_chat_message', { requestId, prompt, activeFilePath });
     } finally {
       signal?.removeEventListener('abort', cancel);
     }
