@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-24T00:00:00Z",
+  "paths": [
+    "/etc",
+    "C:\\Windows\\System32",
+    "local_paths/restricted_vault"
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0.0",
+  "registry_kind": "official_toolchain_docs",
+  "note": "Official documentation URLs for supported build toolchains. Strictly separated from local_paths/.",
+  "toolchains": [
+    {
+      "id": "cargo",
+      "pool": "rust",
+      "languages": ["rust"],
+      "version_pin": "1.83",
+      "official_urls": [
+        "https://doc.rust-lang.org/cargo/",
+        "https://doc.rust-lang.org/cargo/reference/manifest.html"
+      ],
+      "workflow_note": "Run cargo check --message-format=json first for fast low-RAM diagnostics before full release linking.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "kotlinc",
+      "pool": "jvm",
+      "languages": ["kotlin", "java"],
+      "version_pin": "2.1",
+      "official_urls": [
+        "https://kotlinlang.org/docs/command-line.html",
+        "https://docs.gradle.org/current/userguide/userguide.html"
+      ],
+      "workflow_note": "Keep JVM daemon disabled or heap-capped (-Xmx) when Max RAM is constrained; prefer incremental compilation per module.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "tsc",
+      "pool": "web",
+      "languages": ["javascript", "css", "xml"],
+      "version_pin": "5.x / 7.x",
+      "official_urls": [
+        "https://www.typescriptlang.org/docs/handbook/compiler-options.html",
+        "https://www.typescriptlang.org/tsconfig/"
+      ],
+      "workflow_note": "Always run --noEmit for fast type verification; parse file(line,col): error TS#### lines into normalized diagnostics.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "ndk_gradle",
+      "pool": "native",
+      "languages": ["cpp", "kotlin", "java"],
+      "version_pin": "NDK r27 / Gradle 8.10",
+      "official_urls": [
+        "https://developer.android.com/ndk/guides",
+        "https://cmake.org/cmake/help/latest/"
+      ],
+      "workflow_note": "Verify CMakeLists.txt ABI filters and JNI signature hashes before invoking native builds; cap parallel -j jobs under tight RAM.",
+      "trust_tag": "official_vendor"
+    }
+  ]
+}

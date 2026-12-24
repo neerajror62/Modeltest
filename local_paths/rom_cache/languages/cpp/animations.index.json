@@ -1,0 +1,6 @@
+{
+  "language": "cpp",
+  "entries": [
+    { "file": "src/native_motion.cpp", "name": "interpolateTransform", "line_range": [14, 48], "tags": ["matrix", "lerp", "native"] }
+  ]
+}

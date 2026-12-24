@@ -1,0 +1,8 @@
+{
+  "language": "rust",
+  "version": "1.83.0",
+  "symbols": [
+    { "name": "engine_compute_frame", "kind": "ffi_export", "signature": "extern \"C\" fn(delta_ms: i64) -> i32", "file": "src/ffi.rs", "line": 10 },
+    { "name": "EngineConfig", "kind": "struct", "signature": "#[repr(C)] pub struct EngineConfig { pub max_ram_mb: u32 }", "file": "src/types.rs", "line": 4 }
+  ]
+}

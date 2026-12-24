@@ -1,0 +1,91 @@
+//! Phase 19 — Minimal chat turn bridge between Tauri host and local runtime.
+//! Enforces active workspace, manual-on engine state, and `Max RAM (MB)` bounds,
+//! returning strictly clean user-facing text responses with zero internal telemetry.
+
+use crate::path_guard::PathGuard;
+use crate::redactor::redact_text;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatEngineMode {
+    Off,
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTurnRequest {
+    pub prompt: String,
+    pub active_workspace_id: String,
+    pub active_file_path: Option<String>,
+    pub engine_mode: ChatEngineMode,
+    pub used_ram_mb: u32,
+    pub max_ram_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTurnResponse {
+    pub ok: bool,
+    pub reply: String,
+}
+
+/// Validates workspace, engine state, and memory bounds for a single chat request,
+/// returning a clean plain-language user response without backend telemetry.
+pub fn handle_chat_turn(
+    guard: &PathGuard,
+    workspace_root: &Path,
+    req: &ChatTurnRequest,
+) -> ChatTurnResponse {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return ChatTurnResponse {
+            ok: false,
+            reply: "Enter a message before sending.".to_string(),
+        };
+    }
+
+    if req.engine_mode != ChatEngineMode::Running {
+        return ChatTurnResponse {
+            ok: false,
+            reply: "The local engine is currently paused or off. Start it from Controls before sending a prompt.".to_string(),
+        };
+    }
+
+    if req.max_ram_mb == 0 || req.used_ram_mb >= req.max_ram_mb {
+        return ChatTurnResponse {
+            ok: false,
+            reply: "Memory limit reached. Raise Max RAM or close unused workspace tasks and try again.".to_string(),
+        };
+    }
+
+    let safe_ws = req.active_workspace_id.trim();
+    if safe_ws.is_empty() {
+        return ChatTurnResponse {
+            ok: false,
+            reply: "Select an active workspace before sending a prompt.".to_string(),
+        };
+    }
+
+    if let Some(ref file_path) = req.active_file_path {
+        if !guard.check_path(file_path).allowed {
+            return ChatTurnResponse {
+                ok: false,
+                reply: "The currently selected file is restricted and cannot be included.".to_string(),
+            };
+        }
+    }
+
+    let cleaned_prompt = redact_text(prompt, guard.restricted_paths(), workspace_root).redacted;
+    let file_note = match req.active_file_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => format!(" Context: {}.", p.trim()),
+        _ => String::new(),
+    };
+
+    ChatTurnResponse {
+        ok: true,
+        reply: format!(
+            "Received in workspace '{safe_ws}'.{file_note} Prompt recorded: \"{cleaned_prompt}\". Connect a local quantized model under local_paths/models/ to generate offline completions."
+        ),
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "language": "css",
+  "version": "CSS4",
+  "symbols": [
+    { "name": "--wb-surface-canvas", "kind": "token", "signature": "#18181b", "file": "src/index.css", "line": 4 },
+    { "name": "--wb-accent-primary", "kind": "token", "signature": "#3b82f6", "file": "src/index.css", "line": 8 }
+  ]
+}

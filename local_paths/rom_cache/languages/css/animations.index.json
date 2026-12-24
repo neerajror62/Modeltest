@@ -1,0 +1,6 @@
+{
+  "language": "css",
+  "entries": [
+    { "file": "src/styles/motion.css", "name": "panelFadeIn", "line_range": [5, 16], "tags": ["keyframes", "opacity", "compositor"] }
+  ]
+}

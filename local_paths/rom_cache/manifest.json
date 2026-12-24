@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0.0",
+  "last_synced_at": "2026-12-16T00:00:00Z",
+  "active_pointer": "v2026.12.16-r1",
+  "sync_interval_days": 7,
+  "override_policy": "rom_cache_overrides_basic_cheat_card",
+  "languages": [
+    {
+      "id": "kotlin",
+      "pool": "jvm",
+      "version": "2.1.0",
+      "last_synced_at": "2026-12-16T00:00:00Z",
+      "active_pointer": "kotlin-2.1.0-r1",
+      "workflow_path": "local_paths/rom_cache/languages/kotlin/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/kotlin/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/kotlin/symbols.json"
+    },
+    {
+      "id": "java",
+      "pool": "jvm",
+      "version": "21",
+      "last_synced_at": "2026-12-20T00:00:00Z",
+      "active_pointer": "java-21-r1",
+      "workflow_path": "local_paths/rom_cache/languages/java/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/java/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/java/symbols.json"
+    },
+    {
+      "id": "rust",
+      "pool": "rust",
+      "version": "1.83.0",
+      "last_synced_at": "2026-12-14T00:00:00Z",
+      "active_pointer": "rust-1.83.0-r1",
+      "workflow_path": "local_paths/rom_cache/languages/rust/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/rust/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/rust/symbols.json"
+    },
+    {
+      "id": "cpp",
+      "pool": "native",
+      "version": "C++20",
+      "last_synced_at": "2026-12-19T00:00:00Z",
+      "active_pointer": "cpp-20-r1",
+      "workflow_path": "local_paths/rom_cache/languages/cpp/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/cpp/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/cpp/symbols.json"
+    },
+    {
+      "id": "javascript",
+      "pool": "web",
+      "version": "ES2023",
+      "last_synced_at": "2026-12-22T00:00:00Z",
+      "active_pointer": "js-es2023-r1",
+      "workflow_path": "local_paths/rom_cache/languages/javascript/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/javascript/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/javascript/symbols.json"
+    },
+    {
+      "id": "css",
+      "pool": "web",
+      "version": "CSS4",
+      "last_synced_at": "2026-12-22T00:00:00Z",
+      "active_pointer": "css-4-r1",
+      "workflow_path": "local_paths/rom_cache/languages/css/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/css/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/css/symbols.json"
+    },
+    {
+      "id": "xml",
+      "pool": "web",
+      "version": "1.0",
+      "last_synced_at": "2026-12-21T00:00:00Z",
+      "active_pointer": "xml-1.0-r1",
+      "workflow_path": "local_paths/rom_cache/languages/xml/workflow.md",
+      "animations_index_path": "local_paths/rom_cache/languages/xml/animations.index.json",
+      "symbols_path": "local_paths/rom_cache/languages/xml/symbols.json"
+    }
+  ]
+}

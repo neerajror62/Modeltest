@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0.0",
+  "plugins": [
+    {
+      "id": "rust-diag-normalizer",
+      "name": "Rust Diagnostic Normalizer",
+      "version": "1.0.0",
+      "enabled": true,
+      "checksum_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "capabilities": ["read_rom_cache", "emit_diagnostics"],
+      "entry": "plugins/rust_diag_normalizer.wasm"
+    },
+    {
+      "id": "xml-color-token-sync",
+      "name": "XML Color Token Sync",
+      "version": "0.9.0",
+      "enabled": false,
+      "checksum_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "capabilities": ["read_workspace", "propose_patch"],
+      "entry": "plugins/xml_color_sync.wasm"
+    }
+  ]
+}

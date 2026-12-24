@@ -1,0 +1,8 @@
+{
+  "language": "java",
+  "version": "21",
+  "symbols": [
+    { "name": "FramePacket", "kind": "record", "signature": "(long timestampMs, int status)", "file": "model/FramePacket.java", "line": 6 },
+    { "name": "NativeHost.dispatch", "kind": "native_method", "signature": "native int dispatch(byte[] payload)", "file": "bridge/NativeHost.java", "line": 12 }
+  ]
+}

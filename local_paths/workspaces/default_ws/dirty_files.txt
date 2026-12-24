@@ -1,0 +1,1 @@
+# Workspace-scoped dirty files (default_ws)

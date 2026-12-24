@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0.0",
+  "base": 10,
+  "digits": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+  "constants": {
+    "pi": {
+      "value": 3.1415,
+      "precision": "approx",
+      "rule": "Use native language PI constants in emitted code; NEVER emit the literal 3.1415 in production formulas.",
+      "native_mappings": {
+        "kotlin": "kotlin.math.PI",
+        "java": "Math.PI",
+        "rust": "std::f64::consts::PI",
+        "cpp": "std::numbers::pi",
+        "javascript": "Math.PI",
+        "css": "calc(3.141592653589793)",
+        "xml": null
+      }
+    }
+  },
+  "operations": {
+    "+": {
+      "name": "addition",
+      "carry_rule": "Align digits right-to-left. At column i, s = a[i] + b[i] + carry_in. Emit digit s % 10; carry_out = floor(s / 10). After MSB, if carry_out > 0 emit carry_out.",
+      "examples": ["7 + 8 = 15 (digit 5, carry 1)", "9 + 1 + 0 = 10 (digit 0, carry 1)"]
+    },
+    "-": {
+      "name": "subtraction",
+      "borrow_rule": "Ensure minuend >= subtrahend (otherwise negate result and swap operands). At column i, d = a[i] - b[i] - borrow_in. If d < 0, d += 10 and borrow_out = 1, else borrow_out = 0.",
+      "examples": ["0 - 7 with borrow 0 -> (10 - 7) = 3, borrow_out = 1"]
+    },
+    "x": {
+      "name": "multiplication",
+      "carry_rule": "For each multiplier digit b[j] right-to-left, multiply multiplicand a[i] with carry = floor((a[i]*b[j] + carry)/10), shift partial product by j zeros, then sum partial products using '+' carry rules.",
+      "examples": ["6 x 7 = 42 (digit 2, carry 4)"]
+    },
+    "/": {
+      "name": "division",
+      "borrow_rule": "Guard divisor == 0 (emit arithmetic error). Process dividend left-to-right; bring down next digit, pick largest q in 0..9 such that q * divisor <= current, subtract using '-' borrow rule, carry remainder forward.",
+      "examples": ["17 / 5 -> q = 3, remainder = 2"]
+    },
+    "%": {
+      "name": "modulo",
+      "borrow_rule": "Guard divisor == 0. Compute remainder r = dividend - (floor(dividend / divisor) * divisor) using '/' and '-' borrow rules. Sign matches dividend under truncated integer semantics.",
+      "examples": ["17 % 5 -> 2", "10 % 3 -> 1"]
+    }
+  }
+}

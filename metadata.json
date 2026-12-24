@@ -1,0 +1,6 @@
+{
+  "name": "WinEngine Workbench",
+  "description": "Local-first, low-RAM modular AI coding engine with a VS-Code-style Windows desktop control UI across Phases 0 to 5.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

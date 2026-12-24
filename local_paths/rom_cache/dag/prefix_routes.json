@@ -1,0 +1,87 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Shared-prefix routing DAG. Nodes merge when invariants and signatures match; fork with guard_condition and target_path when behavior diverges.",
+  "root": "platform_entry",
+  "nodes": [
+    {
+      "id": "platform_entry",
+      "prefix": ["validate_path_guard", "resolve_language_priority", "load_rom_manifest"],
+      "kind": "shared",
+      "merged_invariants": ["canonical_path_check", "explicit_over_pref_over_default", "rom_overrides_cheat_card"],
+      "edges": [
+        { "guard_condition": "platform == 'android' && (lang == 'kotlin' || lang == 'java')", "target_path": "jvm_android_branch" },
+        { "guard_condition": "platform == 'windows' && (lang == 'rust' || lang == 'cpp')", "target_path": "native_abi_branch" },
+        { "guard_condition": "platform == 'web' && (lang == 'javascript' || lang == 'css' || lang == 'xml')", "target_path": "web_ui_branch" },
+        { "guard_condition": "lang == 'cpp' && has_jni == true", "target_path": "jni_bridge_fork" }
+      ]
+    },
+    {
+      "id": "jvm_android_branch",
+      "prefix": ["pre_mount_ext_check", "skeleton_contracts"],
+      "kind": "merged",
+      "pool": "jvm",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/kotlin.md",
+      "edges": [
+        { "guard_condition": "requires_xml_layout == true", "target_path": "android_xml_merge" },
+        { "guard_condition": "requires_xml_layout == false", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "native_abi_branch",
+      "prefix": ["pre_mount_ext_check", "check_c_abi_exports"],
+      "kind": "fork",
+      "pool": "native",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/cpp.md",
+      "edges": [
+        { "guard_condition": "lang == 'rust'", "target_path": "rust_cargo_fork" },
+        { "guard_condition": "lang == 'cpp'", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "rust_cargo_fork",
+      "prefix": ["pre_mount_ext_check", "cargo_check_low_ram"],
+      "kind": "fork",
+      "pool": "rust",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/cargo.md",
+      "edges": [
+        { "guard_condition": "always", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "jni_bridge_fork",
+      "prefix": ["verify_jni_symbol_hash", "verify_header_guards"],
+      "kind": "fork",
+      "pool": "native",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/cpp.md",
+      "edges": [
+        { "guard_condition": "always", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "web_ui_branch",
+      "prefix": ["pre_mount_ext_check", "token_contract_check"],
+      "kind": "merged",
+      "pool": "web",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/tsc.md",
+      "edges": [
+        { "guard_condition": "always", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "android_xml_merge",
+      "prefix": ["xml_tag_balance_check", "color_token_sync"],
+      "kind": "merged",
+      "pool": "web",
+      "rulebook_ref": "local_paths/rom_cache/rules/toolchains/tsc.md",
+      "edges": [
+        { "guard_condition": "always", "target_path": "compile_and_audit" }
+      ]
+    },
+    {
+      "id": "compile_and_audit",
+      "prefix": ["symbol_auditor", "lexer_bracket_check", "watchdog_supervised_compile", "scoped_patch_loop"],
+      "kind": "terminal",
+      "edges": []
+    }
+  ]
+}

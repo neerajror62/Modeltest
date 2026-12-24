@@ -1,0 +1,161 @@
+//! `winengine-core`: Local-first, low-RAM modular AI coding engine (Phases 0–14, 16–21).
+//! Strictly Rust with zero TypeScript inside `core/`.
+
+#[path = "../security/path_guard.rs"]
+pub mod path_guard;
+#[path = "../security/redactor.rs"]
+pub mod redactor;
+#[path = "../security/backup_gate.rs"]
+pub mod backup_gate;
+
+#[path = "../router/hierarchical_router.rs"]
+pub mod hierarchical_router;
+#[path = "../router/extension_verifier.rs"]
+pub mod extension_verifier;
+
+#[path = "../audit/symbol_auditor.rs"]
+pub mod symbol_auditor;
+#[path = "../audit/bracket_checker.rs"]
+pub mod bracket_checker;
+
+#[path = "../generator/skeleton_builder.rs"]
+pub mod skeleton_builder;
+
+#[path = "../compiler/partition_pool.rs"]
+pub mod partition_pool;
+#[path = "../compiler/watchdog.rs"]
+pub mod watchdog;
+#[path = "../compiler/error_normalizer.rs"]
+pub mod error_normalizer;
+
+#[path = "../terminal/command_allowlist.rs"]
+pub mod command_allowlist;
+#[path = "../terminal/patch_applier.rs"]
+pub mod patch_applier;
+
+#[path = "../lifecycle/sync_scheduler.rs"]
+pub mod sync_scheduler;
+#[path = "../lifecycle/provenance_controller.rs"]
+pub mod provenance_controller;
+#[path = "../lifecycle/ram_degradation.rs"]
+pub mod ram_degradation;
+
+#[path = "../runtime/model_loader.rs"]
+pub mod model_loader;
+#[path = "../runtime/kv_cache_manager.rs"]
+pub mod kv_cache_manager;
+#[path = "../runtime/execution_loop.rs"]
+pub mod execution_loop;
+
+#[path = "../context/context_assembler.rs"]
+pub mod context_assembler;
+#[path = "../context/token_budgeter.rs"]
+pub mod token_budgeter;
+
+#[path = "../tools/tool_parser.rs"]
+pub mod tool_parser;
+#[path = "../tools/schema_validator.rs"]
+pub mod schema_validator;
+#[path = "../tools/loop_breaker.rs"]
+pub mod loop_breaker;
+
+#[path = "../helpers/math_helper.rs"]
+pub mod math_helper;
+#[path = "../helpers/line_offset_tracker.rs"]
+pub mod line_offset_tracker;
+#[path = "../helpers/dirty_sync.rs"]
+pub mod dirty_sync;
+
+#[path = "../state/task_journal.rs"]
+pub mod task_journal;
+#[path = "../state/audit_logger.rs"]
+pub mod audit_logger;
+#[path = "../state/crash_recovery.rs"]
+pub mod crash_recovery;
+
+#[path = "../workspace/workspace_manager.rs"]
+pub mod workspace_manager;
+#[path = "../workspace/switch_guard.rs"]
+pub mod switch_guard;
+#[path = "../workspace/cache_promoter.rs"]
+pub mod cache_promoter;
+
+#[path = "../plugins/plugin_loader.rs"]
+pub mod plugin_loader;
+#[path = "../plugins/capability_sandbox.rs"]
+pub mod capability_sandbox;
+#[path = "../plugins/plugin_lifecycle.rs"]
+pub mod plugin_lifecycle;
+
+#[path = "../review/diff_builder.rs"]
+pub mod diff_builder;
+#[path = "../review/rollback_manager.rs"]
+pub mod rollback_manager;
+#[path = "../review/export_packager.rs"]
+pub mod export_packager;
+
+#[path = "../integrity/artifact_verifier.rs"]
+pub mod artifact_verifier;
+#[path = "../integrity/quarantine_vault.rs"]
+pub mod quarantine_vault;
+#[path = "../integrity/safe_import.rs"]
+pub mod safe_import;
+
+#[path = "../custom_phase/spec_parser.rs"]
+pub mod custom_phase_spec_parser;
+#[path = "../custom_phase/scope_lock.rs"]
+pub mod scope_lock;
+#[path = "../custom_phase/executor.rs"]
+pub mod custom_phase_executor;
+
+#[path = "../cleanup/reset_planner.rs"]
+pub mod reset_planner;
+#[path = "../cleanup/safe_wiper.rs"]
+pub mod safe_wiper;
+#[path = "../cleanup/uninstall_manifest.rs"]
+pub mod uninstall_manifest;
+
+#[path = "../portability/bundle_builder.rs"]
+pub mod bundle_builder;
+#[path = "../portability/bundle_inspector.rs"]
+pub mod bundle_inspector;
+#[path = "../portability/bundle_unpacker.rs"]
+pub mod bundle_unpacker;
+
+#[path = "../model_creator/model_spec.rs"]
+pub mod model_spec;
+#[path = "../model_creator/scaffolder.rs"]
+pub mod model_scaffolder;
+#[path = "../model_creator/chat_bridge.rs"]
+pub mod chat_bridge;
+
+#[path = "../model_core/tensor_layout.rs"]
+pub mod tensor_layout;
+#[path = "../model_core/tokenizer_engine.rs"]
+pub mod tokenizer_engine;
+#[path = "../model_core/transformer_block.rs"]
+pub mod transformer_block;
+#[path = "../model_core/sampling_engine.rs"]
+pub mod sampling_engine;
+#[path = "../model_core/engine_runner.rs"]
+pub mod engine_runner;
+#[path = "../model_core/rope_gqa.rs"]
+pub mod rope_gqa;
+#[path = "../model_core/quant_kernels.rs"]
+pub mod quant_kernels;
+#[path = "../model_core/kv_ring.rs"]
+pub mod kv_ring;
+#[path = "../model_core/stream_decoder.rs"]
+pub mod stream_decoder;
+
+#[path = "../terminal_host/output_filter.rs"]
+pub mod output_filter;
+#[path = "../terminal_host/cmd_session.rs"]
+pub mod cmd_session;
+
+
+
+
+
+
+

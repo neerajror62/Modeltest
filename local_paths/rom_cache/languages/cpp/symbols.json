@@ -1,0 +1,8 @@
+{
+  "language": "cpp",
+  "version": "C++20",
+  "symbols": [
+    { "name": "Java_com_winengine_EngineBridge_computeFrame", "kind": "jni_export", "signature": "jint (JNIEnv*, jobject, jlong)", "file": "src/jni_bridge.cpp", "line": 18 },
+    { "name": "engine_init_abi", "kind": "c_abi", "signature": "int engine_init_abi(uint32_t max_ram_mb)", "file": "include/engine_abi.h", "line": 9 }
+  ]
+}

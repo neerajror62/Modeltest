@@ -1,0 +1,7 @@
+{
+  "language": "javascript",
+  "entries": [
+    { "file": "ui/src/motion.js", "name": "easeOutExpo", "line_range": [2, 11], "tags": ["easing", "ui", "transition"] },
+    { "file": "ui/src/drawer.js", "name": "toggleSidePane", "line_range": [14, 38], "tags": ["sidebar", "transform", "opacity"] }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0.0",
+  "models": [
+    {
+      "id": "frozen-base-q4km",
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "estimated_ram_mb": 320,
+      "max_context_tokens": 4096,
+      "read_only": true,
+      "note": "Default low-RAM frozen base abstraction; loads strictly on manual On command."
+    },
+    {
+      "id": "frozen-base-q8_0",
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "estimated_ram_mb": 640,
+      "max_context_tokens": 8192,
+      "read_only": true,
+      "note": "Higher-precision frozen base abstraction for larger Max RAM budgets."
+    }
+  ]
+}

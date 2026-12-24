@@ -1,0 +1,7 @@
+{
+  "language": "kotlin",
+  "entries": [
+    { "file": "ui/Transitions.kt", "name": "fadeScaleSpec", "line_range": [12, 34], "tags": ["fade", "scale", "compose"] },
+    { "file": "ui/SheetMotion.kt", "name": "slideDrawerEnter", "line_range": [8, 29], "tags": ["drawer", "spring", "motion"] }
+  ]
+}

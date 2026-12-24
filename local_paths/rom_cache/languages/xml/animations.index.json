@@ -1,0 +1,6 @@
+{
+  "language": "xml",
+  "entries": [
+    { "file": "res/anim/fade_in.xml", "name": "fade_in", "line_range": [1, 9], "tags": ["alpha", "android-anim"] }
+  ]
+}

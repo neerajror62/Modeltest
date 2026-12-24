@@ -1,0 +1,8 @@
+{
+  "language": "xml",
+  "version": "1.0",
+  "symbols": [
+    { "name": "color/wb_primary", "kind": "resource", "signature": "#3B82F6", "file": "res/values/colors.xml", "line": 3 },
+    { "name": "color/wb_surface", "kind": "resource", "signature": "#18181B", "file": "res/values/colors.xml", "line": 4 }
+  ]
+}

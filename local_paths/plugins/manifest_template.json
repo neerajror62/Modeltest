@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0.0",
+  "id": "plugin-id",
+  "name": "Human Readable Name",
+  "version": "1.0.0",
+  "checksum_sha256": "<64-hex-sha256>",
+  "capabilities": ["read_rom_cache"],
+  "denied_capabilities": ["bypass_path_guard", "raw_shell_exec", "network_unrestricted"],
+  "entry": "plugins/<id>.wasm"
+}

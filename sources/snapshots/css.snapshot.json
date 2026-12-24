@@ -1,0 +1,11 @@
+{
+  "language": "css",
+  "version_pin": "CSS Color 4",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://www.w3.org/TR/css-color-4/",
+  "trust_tag": "official_standard",
+  "key_invariants": ["token-custom-properties", "wcag-aa-contrast", "no-important-hacks"],
+  "pi_constant": "calc(3.141592653589793)",
+  "raw_dump_omitted": true
+}

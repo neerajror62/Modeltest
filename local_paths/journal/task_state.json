@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-my1q43cp",
+  "phase": "PHASE_6_ACTIVE",
+  "active_platform": "windows",
+  "active_lang": "kotlin",
+  "mounted_partition": null,
+  "backup_snapshot_id": null,
+  "retry_count": 0,
+  "pending_user_verification": false,
+  "cursor": {
+    "step_index": 0,
+    "token_offset": 0,
+    "checkpoint_hash": null
+  },
+  "updated_at": "2026-12-24T15:35:36.698Z"
+}

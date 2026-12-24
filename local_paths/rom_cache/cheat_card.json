@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "purpose": "first_hop_routing_only",
+  "precedence_rule": "ROM cache always overrides basic cheat-card memory on any conflict.",
+  "languages": {
+    "kotlin": { "extensions": [".kt", ".kts"], "pool": "jvm", "keywords": ["fun", "val", "var", "data class", "suspend"], "toolchain_ref": "kotlin.md" },
+    "java": { "extensions": [".java"], "pool": "jvm", "keywords": ["class", "public static void", "record", "package"], "toolchain_ref": "kotlin.md" },
+    "rust": { "extensions": [".rs"], "pool": "rust", "keywords": ["fn", "let mut", "impl", "struct", "Cargo"], "toolchain_ref": "cargo.md" },
+    "cpp": { "extensions": [".cpp", ".cc", ".cxx", ".h", ".hpp"], "pool": "native", "keywords": ["namespace", "extern \"C\"", "std::", "CMake"], "toolchain_ref": "cpp.md" },
+    "javascript": { "extensions": [".js", ".mjs", ".cjs", ".ts", ".tsx"], "pool": "web", "keywords": ["export", "import", "async function", "const"], "toolchain_ref": "tsc.md" },
+    "css": { "extensions": [".css"], "pool": "web", "keywords": [":root", "@keyframes", "display:", "grid"], "toolchain_ref": "tsc.md" },
+    "xml": { "extensions": [".xml"], "pool": "web", "keywords": ["xmlns:", "<LinearLayout", "<manifest", "<?xml"], "toolchain_ref": "tsc.md" }
+  }
+}

@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-24T15:34:46.845Z","event":"RECOVERY","detail":"Startup recovery checked: 0 orphaned leases cleared, 0 staging dirs rolled back. Engine remains OFF (manual start only).","redaction_count":0}
+{"timestamp":"2026-12-24T15:35:29.147Z","event":"RECOVERY","detail":"Startup recovery checked: 0 orphaned leases cleared, 0 staging dirs rolled back. Engine remains OFF (manual start only).","redaction_count":0}
+{"timestamp":"2026-12-24T15:35:36.698Z","event":"LIFECYCLE","detail":"Engine transitioned OFF -> RUNNING. Loaded Q4_K_M read-only.","redaction_count":0}
+{"timestamp":"2026-12-24T15:35:37.027Z","event":"PATHGUARD_BLOCK","detail":"Denied probe on ../restricted_vault/secret.env: Path escapes the workspace root boundary.","redaction_count":0}

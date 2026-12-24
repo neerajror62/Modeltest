@@ -1,0 +1,11 @@
+{
+  "language": "kotlin",
+  "version_pin": "2.1.0",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://kotlinlang.org/docs/home.html",
+  "trust_tag": "official_vendor",
+  "key_invariants": ["null-safety", "data-class-equals", "coroutine-structured-concurrency"],
+  "pi_constant": "kotlin.math.PI",
+  "raw_dump_omitted": true
+}

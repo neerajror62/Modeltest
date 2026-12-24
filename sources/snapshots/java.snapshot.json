@@ -1,0 +1,11 @@
+{
+  "language": "java",
+  "version_pin": "21 LTS",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://docs.oracle.com/en/java/javase/21/docs/api/index.html",
+  "trust_tag": "official_vendor",
+  "key_invariants": ["package-matches-path", "record-immutability", "explicit-checked-exceptions"],
+  "pi_constant": "Math.PI",
+  "raw_dump_omitted": true
+}

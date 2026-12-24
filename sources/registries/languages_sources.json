@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.0.0",
+  "registry_kind": "official_web_resources",
+  "note": "Contains strictly official online documentation URLs, version pins, concise workflow notes, and trust tags. Local disk and ROM cache paths live exclusively in local_paths/.",
+  "languages": [
+    {
+      "id": "kotlin",
+      "display_name": "Kotlin",
+      "version_pin": "2.1.0",
+      "official_urls": [
+        "https://kotlinlang.org/docs/home.html",
+        "https://kotlinlang.org/api/core/kotlin-stdlib/",
+        "https://developer.android.com/kotlin"
+      ],
+      "extensions": [".kt", ".kts"],
+      "workflow_note": "Favor immutable data classes, explicit nullability contracts, and coroutines over raw threads. Use Kotlin stdlib kotlin.math.PI instead of literal approximations.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "java",
+      "display_name": "Java",
+      "version_pin": "21 LTS",
+      "official_urls": [
+        "https://docs.oracle.com/en/java/javase/21/docs/api/index.html",
+        "https://dev.java/learn/"
+      ],
+      "extensions": [".java"],
+      "workflow_note": "Align package declarations to directory layout, declare checked exceptions explicitly, and prefer records for DTO contracts. Use Math.PI for trigonometric constants.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "rust",
+      "display_name": "Rust",
+      "version_pin": "1.83.0",
+      "official_urls": [
+        "https://doc.rust-lang.org/book/",
+        "https://doc.rust-lang.org/std/",
+        "https://doc.rust-lang.org/nomicon/ffi.html"
+      ],
+      "extensions": [".rs"],
+      "workflow_note": "Check ownership and Result<T, E> propagation before unsafe FFI blocks. Mark C-ABI exports with #[no_mangle] extern \"C\". Use std::f64::consts::PI.",
+      "trust_tag": "official_vendor"
+    },
+    {
+      "id": "cpp",
+      "display_name": "C++",
+      "version_pin": "C++20",
+      "official_urls": [
+        "https://en.cppreference.com/w/cpp",
+        "https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines"
+      ],
+      "extensions": [".cpp", ".cc", ".cxx", ".h", ".hpp"],
+      "workflow_note": "Enforce RAII smart pointers, explicit header guards, and extern \"C\" ABI boundaries for JNI/FFI bridges. Use std::numbers::pi from <numbers>.",
+      "trust_tag": "standards_reference"
+    },
+    {
+      "id": "javascript",
+      "display_name": "JavaScript",
+      "version_pin": "ES2023",
+      "official_urls": [
+        "https://developer.mozilla.org/en-US/docs/Web/JavaScript",
+        "https://tc39.es/ecma262/"
+      ],
+      "extensions": [".js", ".mjs", ".cjs", ".ts", ".tsx"],
+      "workflow_note": "Use strict ESM imports, explicit async error handling, and pure helper modules detached from DOM side effects. Use Math.PI.",
+      "trust_tag": "official_standard"
+    },
+    {
+      "id": "css",
+      "display_name": "CSS",
+      "version_pin": "CSS Level 3 / Color 4",
+      "official_urls": [
+        "https://developer.mozilla.org/en-US/docs/Web/CSS",
+        "https://www.w3.org/TR/css-color-4/"
+      ],
+      "extensions": [".css"],
+      "workflow_note": "Define shared color tokens as CSS custom properties, avoid !important overrides, and preserve WCAG AA contrast across light/dark surfaces.",
+      "trust_tag": "official_standard"
+    },
+    {
+      "id": "xml",
+      "display_name": "XML",
+      "version_pin": "XML 1.0 (Fifth Edition)",
+      "official_urls": [
+        "https://www.w3.org/TR/xml/",
+        "https://developer.android.com/guide/topics/resources/overview"
+      ],
+      "extensions": [".xml"],
+      "workflow_note": "Validate balanced open/close tags, single root node, proper attribute escaping, and Android namespace declarations before mounting resources.",
+      "trust_tag": "official_standard"
+    }
+  ]
+}

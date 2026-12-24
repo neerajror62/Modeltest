@@ -1,0 +1,11 @@
+{
+  "language": "rust",
+  "version_pin": "1.83.0",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://doc.rust-lang.org/std/",
+  "trust_tag": "official_vendor",
+  "key_invariants": ["ownership-borrow-checker", "explicit-result-handling", "c-abi-repr-c"],
+  "pi_constant": "std::f64::consts::PI",
+  "raw_dump_omitted": true
+}

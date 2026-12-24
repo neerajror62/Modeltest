@@ -1,0 +1,6 @@
+{
+  "workspace_id": "default_ws",
+  "entries": [
+    { "file": "app_ui_windows/src/App.tsx", "name": "panelTransition", "line_range": [12, 28], "tags": ["transform", "opacity"] }
+  ]
+}

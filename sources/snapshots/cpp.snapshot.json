@@ -1,0 +1,11 @@
+{
+  "language": "cpp",
+  "version_pin": "C++20",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://en.cppreference.com/w/cpp",
+  "trust_tag": "standards_reference",
+  "key_invariants": ["raii-smart-pointers", "header-include-guards", "extern-c-ffi-surface"],
+  "pi_constant": "std::numbers::pi",
+  "raw_dump_omitted": true
+}

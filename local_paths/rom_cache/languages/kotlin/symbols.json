@@ -1,0 +1,8 @@
+{
+  "language": "kotlin",
+  "version": "2.1.0",
+  "symbols": [
+    { "name": "EngineBridge.computeFrame", "kind": "external_fn", "signature": "(deltaMs: Long) -> Int", "file": "bridge/EngineBridge.kt", "line": 14 },
+    { "name": "ColorTokens", "kind": "object", "signature": "object ColorTokens { primary: Long, surface: Long }", "file": "theme/ColorTokens.kt", "line": 5 }
+  ]
+}

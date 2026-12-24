@@ -1,0 +1,7 @@
+{
+  "language": "rust",
+  "entries": [
+    { "file": "src/easing.rs", "name": "cubic_out", "line_range": [4, 19], "tags": ["easing", "physics", "curve"] },
+    { "file": "src/spring.rs", "name": "step_damped_spring", "line_range": [22, 54], "tags": ["spring", "fixed-step", "animation"] }
+  ]
+}

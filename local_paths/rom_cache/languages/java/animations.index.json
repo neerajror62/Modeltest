@@ -1,0 +1,6 @@
+{
+  "language": "java",
+  "entries": [
+    { "file": "anim/ValueAnimatorFactory.java", "name": "createFadeAnimator", "line_range": [18, 45], "tags": ["android", "fade", "interpolator"] }
+  ]
+}

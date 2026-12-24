@@ -1,0 +1,11 @@
+{
+  "language": "xml",
+  "version_pin": "XML 1.0",
+  "snapshot_kind": "pinned_metadata_template",
+  "checked_at": "2026-12-20T00:00:00Z",
+  "source_url": "https://www.w3.org/TR/xml/",
+  "trust_tag": "official_standard",
+  "key_invariants": ["single-root-element", "balanced-tag-stack", "escaped-attributes"],
+  "pi_constant": null,
+  "raw_dump_omitted": true
+}

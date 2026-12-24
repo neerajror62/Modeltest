@@ -1,0 +1,8 @@
+{
+  "language": "javascript",
+  "version": "ES2023",
+  "symbols": [
+    { "name": "dispatchHostAction", "kind": "function", "signature": "async (action: string, payload: unknown) => Promise<HostResponse>", "file": "app_ui_windows/ui/src/lib/api.ts", "line": 12 },
+    { "name": "redactOutput", "kind": "function", "signature": "(text: string, restricted: string[]) => string", "file": "core/security/redactor.ts", "line": 18 }
+  ]
+}

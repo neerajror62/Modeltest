@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "snapshot_kind": "pinned_metadata_template",
+  "language": "<lang>",
+  "version_pin": "<semver>",
+  "source_url": "https://example.org/official-docs",
+  "trust_tag": "official_vendor",
+  "checked_at": "2026-12-24T00:00:00Z",
+  "key_invariants": [],
+  "pi_constant": null,
+  "raw_dump_omitted": true
+}

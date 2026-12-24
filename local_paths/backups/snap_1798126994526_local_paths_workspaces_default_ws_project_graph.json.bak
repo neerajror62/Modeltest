@@ -1,0 +1,9 @@
+{
+  "workspace_id": "default_ws",
+  "schema_version": "1.0.0",
+  "nodes": [
+    { "id": "core_ffi", "lang": "rust", "file": "core/src/lib.rs", "exports": ["engine_compute_frame"] },
+    { "id": "tauri_bridge", "lang": "rust", "file": "app_ui_windows/src-tauri/src/bridge.rs", "depends_on": ["core_ffi"] },
+    { "id": "react_ui", "lang": "javascript", "file": "app_ui_windows/src/App.tsx", "depends_on": ["tauri_bridge"] }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "workspace_id": "default_ws",
+  "mode": "extend_global_only",
+  "additional_restricted_paths": [
+    "local_paths/workspaces/default_ws/private_scratch"
+  ]
+}
