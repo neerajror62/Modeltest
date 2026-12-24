@@ -1,15 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Settings, X } from 'lucide-react';
-import { hostBridge, type BatchReviewSummary, type ReleaseReadinessSummary } from '../host/bridge';
+import {
+  hostBridge,
+  type BatchReviewSummary,
+  type ProjectDiagnostic,
+  type ReleaseReadinessSummary,
+} from '../host/bridge';
 import { useUiStore } from './state/uiStore';
 import { folderTree, isLocalPathAllowed, localFolderBridge, type LocalFolder } from './state/localFolderBridge';
 import { FolderTreePanel } from './components/FolderTreePanel';
-import { CodeViewerPanel } from './components/CodeViewerPanel';
+import { CodeViewerPanel, type CodeFocusTarget } from './components/CodeViewerPanel';
 import { ChatPanel } from './components/ChatPanel';
+import { CompileActionButton } from './components/CompileActionButton';
 import { TopPowerBar } from './components/TopPowerBar';
 import { BatchReview, DiffReviewPanel } from './components/DiffReviewPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SplitPaneWorkbench } from './components/SplitPaneWorkbench';
+import {
+  buildBasicOrProjectChatReply,
+  buildImprovementAdvisorReport,
+  buildRepoGraphFromFiles,
+  buildSymbolIndexFromFiles,
+  buildWorkflowSummary,
+  classifyWorkbenchPrompt,
+  collectVisibleTreeFilePaths,
+  extractLiteralSearchQuery,
+  formatAdvisorReply,
+  formatCompileDiagnosticsReply,
+  formatDeepExplainReply,
+  formatProjectCheckSummary,
+  isBasicConversationalPrompt,
+  isQuotedOrWordLiteralSearch,
+} from './state/projectCheckIntent';
 
 export function App() {
   const ui = useUiStore();
@@ -23,6 +45,7 @@ export function App() {
   const [batch, setBatch] = useState<BatchReviewSummary | null>(null);
   const [readiness, setReadiness] = useState<ReleaseReadinessSummary | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [focusTarget, setFocusTarget] = useState<CodeFocusTarget | null>(null);
   const batchInFlight = useRef(false);
   const saveInFlight = useRef(false);
   const workspace = snapshot?.active_workspace_id;
@@ -173,6 +196,24 @@ export function App() {
       <header className="flex min-h-12 min-w-0 max-w-full shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#1f2024] px-3 py-1.5">
         <span className="min-w-0 flex-1 truncate whitespace-nowrap text-sm font-semibold">WinEngine Workbench</span>
         <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
+          <CompileActionButton
+            onScan={() => hostBridge.scanProjectDiagnostics(Boolean(folder))}
+            onSelectDiagnostic={(diagnostic: ProjectDiagnostic) => {
+              const targetPath = folder
+                ? (diagnostic.filePath.startsWith(`${folder.name}/`)
+                  ? diagnostic.filePath
+                  : `${folder.name}/${diagnostic.filePath}`)
+                : (diagnostic.filePath.startsWith(`local_paths/workspaces/${snapshot.active_workspace_id}/`)
+                  ? diagnostic.filePath
+                  : `local_paths/workspaces/${snapshot.active_workspace_id}/${diagnostic.filePath}`);
+              setFocusTarget({
+                path: targetPath,
+                line: diagnostic.line,
+                nonce: Date.now(),
+              });
+              void openFile(targetPath);
+            }}
+          />
           <TopPowerBar engineState={snapshot.engine_state} onAction={async (action) => {
             try {
               const response = await hostBridge.lifecycle(action);
@@ -214,6 +255,7 @@ export function App() {
             tabs={tabsVisible}
             activeTabId={activeTabId}
             diffs={ui.diffs}
+            focusTarget={focusTarget}
             onSelectTab={(id) => { selection.current++; setActiveTabId(id); }}
             onCloseTab={(id) => { selection.current++; ui.closeTab(id); }}
             onChangeDraft={(id, value) => { if (!batchInFlight.current) ui.updateTabDraft(id, value); }}
@@ -245,6 +287,243 @@ export function App() {
               compact
               activeFilePath={activeFilePath}
               onSend={async (prompt, signal) => {
+                if (folder && snapshot.engine_state === 'RUNNING') {
+                  const prefix = `${folder.name}/`;
+                  const visibleTreePaths = collectVisibleTreeFilePaths(localTree);
+                  const visibleFiles = visibleTreePaths.map((p) =>
+                    p.startsWith(prefix) ? p.slice(prefix.length) : p,
+                  );
+                  const lowerPrompt = prompt.toLowerCase();
+                  const hasFileTarget = visibleFiles.some((rel) => {
+                    const base = (rel.split('/').at(-1) ?? rel).toLowerCase();
+                    return (
+                      lowerPrompt.includes(rel.toLowerCase()) ||
+                      (base.includes('.') && lowerPrompt.includes(base))
+                    );
+                  });
+                  const activeRel = activeFilePath
+                    ? (activeFilePath.startsWith(prefix) ? activeFilePath.slice(prefix.length) : activeFilePath)
+                    : null;
+                  const localIntent = classifyWorkbenchPrompt(prompt, { hasFileTarget });
+                  const literalSearch = isQuotedOrWordLiteralSearch(prompt) && !localIntent;
+                  const looksLikeWorkspaceFileAction =
+                    /^\/(read|open|search|find|grep|create|edit|batch)\b/i.test(prompt.trim()) ||
+                    hasFileTarget ||
+                    /\b(create|make|new file|search|find|grep|read|open)\b/i.test(lowerPrompt);
+
+                  if (literalSearch) {
+                    const query = extractLiteralSearchQuery(prompt);
+                    if (!query) {
+                      return { ok: false, reply: 'Enter a search term.', affectedFiles: [], hasDiff: false };
+                    }
+                    const qLower = query.toLowerCase();
+                    const hits: string[] = [];
+                    const matchedFiles: string[] = [];
+                    let bytesRead = 0;
+                    for (const fullPath of visibleTreePaths.slice(0, 384)) {
+                      if (signal.aborted) throw new DOMException('Chat was cancelled.', 'AbortError');
+                      if (bytesRead >= 3 * 1024 * 1024) break;
+                      if (!isLocalPathAllowed(fullPath, snapshot.restricted_paths)) continue;
+                      if (!/\.(rs|ts|tsx|js|jsx|kt|kts|java|c|cc|cpp|h|hpp|py|go|toml|json|gradle|cmake|txt|md)$/i.test(fullPath)) continue;
+                      try {
+                        const text = await localFolderBridge.read(folder, fullPath, snapshot.restricted_paths);
+                        const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+                        const slice = text.slice(0, 128 * 1024);
+                        bytesRead += slice.length;
+                        const lines = slice.replace(/\r\n/g, '\n').split('\n');
+                        for (let i = 0; i < lines.length; i++) {
+                          if (lines[i].toLowerCase().includes(qLower)) {
+                            hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 120)}`);
+                            if (!matchedFiles.includes(rel) && matchedFiles.length < 10) matchedFiles.push(rel);
+                            if (hits.length >= 15) break;
+                          }
+                        }
+                        if (hits.length >= 15) break;
+                      } catch {
+                        // Skip unreadable or oversized file
+                      }
+                    }
+                    return {
+                      ok: true,
+                      reply:
+                        hits.length > 0
+                          ? `Found ${hits.length} match${hits.length === 1 ? '' : 'es'} for "${query}":\n${hits.join('\n')}`
+                          : `No matches found for "${query}".`,
+                      affectedFiles: matchedFiles,
+                      hasDiff: false,
+                    };
+                  }
+
+                  if (
+                    localIntent ||
+                    isBasicConversationalPrompt(prompt, hasFileTarget) ||
+                    !looksLikeWorkspaceFileAction
+                  ) {
+                    if (signal.aborted) {
+                      throw new DOMException('Chat was cancelled.', 'AbortError');
+                    }
+                    if (localIntent === 'compile_diagnostics') {
+                      const report = await hostBridge.scanProjectDiagnostics(true);
+                      if (signal.aborted) {
+                        throw new DOMException('Chat was cancelled.', 'AbortError');
+                      }
+                      const affected = Array.from(
+                        new Set([...report.errors, ...report.unresolved].map((d) => d.filePath)),
+                      ).slice(0, 15);
+                      return {
+                        ok: true,
+                        reply: formatCompileDiagnosticsReply({ prompt, report }),
+                        affectedFiles: affected,
+                        hasDiff: false,
+                      };
+                    }
+
+                    const isDeepAnalysis =
+                      localIntent === 'improve_project' ||
+                      localIntent === 'idea_brainstorm' ||
+                      localIntent === 'deep_explain';
+
+                    const snippetTargets = visibleTreePaths
+                      .filter((fullPath) => {
+                        const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+                        const base = (rel.split('/').at(-1) ?? rel).toLowerCase();
+                        if (
+                          [
+                            'cargo.toml',
+                            'package.json',
+                            'tsconfig.json',
+                            'cmakelists.txt',
+                            'build.gradle',
+                            'build.gradle.kts',
+                            'settings.gradle',
+                            'settings.gradle.kts',
+                            'pyproject.toml',
+                            'go.mod',
+                            'readme.md',
+                            'readme.txt',
+                            'readme',
+                            'readme.rst',
+                          ].includes(base)
+                        ) {
+                          return true;
+                        }
+                        if (
+                          isDeepAnalysis &&
+                          /\.(rs|ts|tsx|js|jsx|kt|kts|java|c|cc|cpp|h|hpp|py|go)$/i.test(base)
+                        ) {
+                          return true;
+                        }
+                        return false;
+                      })
+                      .slice(0, isDeepAnalysis ? 384 : 12);
+
+                    const filesMap: Record<string, string> = {};
+                    let totalBytesRead = 0;
+                    const maxBytesTotal = 3 * 1024 * 1024;
+                    const maxBytesPerFile = isDeepAnalysis ? 128 * 1024 : 16 * 1024;
+                    for (const fullPath of snippetTargets) {
+                      if (signal.aborted) {
+                        throw new DOMException('Chat was cancelled.', 'AbortError');
+                      }
+                      if (totalBytesRead >= maxBytesTotal) break;
+                      if (!isLocalPathAllowed(fullPath, snapshot.restricted_paths)) continue;
+                      try {
+                        const text = await localFolderBridge.read(folder, fullPath, snapshot.restricted_paths);
+                        const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+                        const bounded = text.slice(0, maxBytesPerFile);
+                        totalBytesRead += bounded.length;
+                        filesMap[rel] = bounded;
+                      } catch {
+                        // Skip unreadable or oversized snippet
+                      }
+                    }
+
+                    if (localIntent === 'deep_explain') {
+                      const graph = buildRepoGraphFromFiles({
+                        workspaceName: folder.name,
+                        filePaths: visibleFiles,
+                        filesMap,
+                      });
+                      const index = buildSymbolIndexFromFiles(filesMap);
+                      const affected = Array.from(
+                        new Set([
+                          ...graph.entrypoints,
+                          ...graph.packages.map((p) => p.manifestPath),
+                          ...visibleFiles,
+                        ]),
+                      ).slice(0, 12);
+                      return {
+                        ok: true,
+                        reply: formatDeepExplainReply({ prompt, graph, index }),
+                        affectedFiles: affected,
+                        hasDiff: false,
+                      };
+                    }
+
+                    if (localIntent === 'improve_project' || localIntent === 'idea_brainstorm') {
+                      const graph = buildRepoGraphFromFiles({
+                        workspaceName: folder.name,
+                        filePaths: visibleFiles,
+                        filesMap,
+                      });
+                      const index = buildSymbolIndexFromFiles(filesMap);
+                      const report = buildImprovementAdvisorReport({ graph, index });
+                      const mode = localIntent === 'idea_brainstorm' ? 'brainstorm' : 'improve';
+                      const affected = Array.from(
+                        new Set([
+                          ...index.markers.map((m) => m.filePath),
+                          ...graph.entrypoints,
+                          ...visibleFiles,
+                        ]),
+                      ).slice(0, 12);
+                      return {
+                        ok: true,
+                        reply: formatAdvisorReply({ prompt, report, mode }),
+                        affectedFiles: affected,
+                        hasDiff: false,
+                      };
+                    }
+
+                    if (localIntent === 'learn_workflow') {
+                      return {
+                        ok: true,
+                        reply: buildWorkflowSummary({
+                          prompt,
+                          filePaths: visibleFiles,
+                          filesMap,
+                        }),
+                        affectedFiles: visibleFiles.slice(0, 12),
+                        hasDiff: false,
+                      };
+                    }
+                    if (localIntent === 'check_summary') {
+                      return {
+                        ok: true,
+                        reply: formatProjectCheckSummary({
+                          prompt,
+                          filePaths: visibleFiles,
+                          activeFilePath: activeRel,
+                          filesMap,
+                        }),
+                        affectedFiles: visibleFiles.slice(0, 10),
+                        hasDiff: false,
+                      };
+                    }
+                    const basicReply = buildBasicOrProjectChatReply({
+                      prompt,
+                      workspaceName: folder.name,
+                      filePaths: visibleFiles,
+                      activeFilePath: activeRel,
+                      filesMap,
+                    });
+                    return {
+                      ok: true,
+                      reply: basicReply.reply,
+                      affectedFiles: basicReply.affectedFiles,
+                      hasDiff: false,
+                    };
+                  }
+                }
                 const reply = await hostBridge.sendChatTurn(prompt, folder ? null : activeFilePath, signal);
                 if (!signal.aborted) {
                   void hostBridge.getBatchReview().then(setBatch).catch(() => undefined);

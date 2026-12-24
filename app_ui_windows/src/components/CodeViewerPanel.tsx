@@ -1,11 +1,19 @@
+import { useEffect, useRef } from 'react';
 import { Save, RotateCcw, X } from 'lucide-react';
 import type { FileDiff } from '../../host/bridge';
 import type { EditorTab } from '../state/uiStore';
+
+export interface CodeFocusTarget {
+  path: string;
+  line: number;
+  nonce: number;
+}
 
 interface CodeViewerPanelProps {
   tabs: EditorTab[];
   activeTabId: string | null;
   diffs: FileDiff[];
+  focusTarget?: CodeFocusTarget | null;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onChangeDraft: (tabId: string, value: string) => void;
@@ -18,6 +26,7 @@ export function CodeViewerPanel({
   tabs,
   activeTabId,
   diffs,
+  focusTarget = null,
   onSelectTab,
   onCloseTab,
   onChangeDraft,
@@ -26,6 +35,8 @@ export function CodeViewerPanel({
   onRollbackDiff,
 }: CodeViewerPanelProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const lineText =
     activeTab?.kind === 'file'
@@ -33,6 +44,40 @@ export function CodeViewerPanel({
       : '';
   const lineCount = Math.max(1, lineText.replace(/\r\n/g, '\n').split('\n').length);
   const isDirty = activeTab?.kind === 'file' && activeTab.editable && activeTab.draft !== activeTab.content;
+
+  const focusMatchesActive =
+    Boolean(
+      focusTarget &&
+        activeTab?.kind === 'file' &&
+        (activeTab.path === focusTarget.path ||
+          activeTab.path.toLowerCase().endsWith(`/${focusTarget.path.toLowerCase()}`)),
+    );
+  const focusedLine = focusMatchesActive && focusTarget ? Math.max(1, Math.min(lineCount, focusTarget.line)) : null;
+
+  useEffect(() => {
+    if (!focusTarget || !focusMatchesActive || focusedLine === null) return;
+    const container = scrollContainerRef.current;
+    if (container) {
+      const lineHeightPx = 24;
+      const paddingTopPx = 16;
+      const targetTop = Math.max(
+        0,
+        paddingTopPx + (focusedLine - 1) * lineHeightPx - Math.floor(container.clientHeight / 3),
+      );
+      container.scrollTop = targetTop;
+    }
+    const ta = textareaRef.current;
+    if (ta && activeTab?.kind === 'file' && activeTab.editable) {
+      const lines = (activeTab.draft ?? '').split('\n');
+      let start = 0;
+      for (let i = 0; i < focusedLine - 1 && i < lines.length; i++) {
+        start += lines[i].length + 1;
+      }
+      const lineLen = lines[focusedLine - 1]?.length ?? 0;
+      ta.focus();
+      ta.setSelectionRange(start, start + lineLen);
+    }
+  }, [focusTarget, focusMatchesActive, focusedLine, activeTab?.id, activeTab?.kind, activeTab?.editable, activeTab?.draft]);
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#18181b]">
@@ -137,18 +182,35 @@ export function CodeViewerPanel({
               </div>
             </div>
 
-            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-auto">
+            <div
+              ref={scrollContainerRef}
+              className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-auto"
+            >
               <div className="flex min-h-full min-w-max font-mono text-xs leading-6">
                 <div
                   aria-hidden="true"
                   className="select-none border-r border-zinc-800/80 bg-[#1a1b1f] px-3 py-4 text-right text-zinc-500 tabular-nums shrink-0"
                 >
-                  {Array.from({ length: lineCount }, (_, idx) => (
-                    <div key={idx}>{idx + 1}</div>
-                  ))}
+                  {Array.from({ length: lineCount }, (_, idx) => {
+                    const num = idx + 1;
+                    const isFocused = focusedLine === num;
+                    return (
+                      <div
+                        key={idx}
+                        className={
+                          isFocused
+                            ? ' -mx-1.5 rounded bg-amber-500/20 px-1.5 font-semibold text-amber-300'
+                            : undefined
+                        }
+                      >
+                        {num}
+                      </div>
+                    );
+                  })}
                 </div>
                 {activeTab.editable ? (
                   <textarea
+                    ref={textareaRef}
                     aria-label={`Editor for ${activeTab.path}`}
                     value={activeTab.draft ?? ''}
                     onChange={(e) => onChangeDraft(activeTab.id, e.target.value)}

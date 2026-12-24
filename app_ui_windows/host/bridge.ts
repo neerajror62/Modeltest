@@ -95,17 +95,147 @@ export interface BatchReviewSummary {
 
 export type BatchReviewStatus = 'applied' | 'cancelled' | 'conflict' | 'unavailable' | 'rolled_back' | 'recovery_required';
 
+export type DiagnosticCategory = 'error' | 'unresolved';
+
+export interface ProjectDiagnostic {
+  category: DiagnosticCategory;
+  filePath: string;
+  line: number;
+  reason: string;
+}
+
+export interface ProjectScanReport {
+  scannedFiles: number;
+  errors: ProjectDiagnostic[];
+  unresolved: ProjectDiagnostic[];
+}
+
+export interface ProjectPurposeSummary {
+  primaryDomain: string;
+  domainTags: string[];
+  subsystems: string[];
+  dataFlow: string;
+  summaryLine: string;
+  readmeExcerpt: string | null;
+  manifestNames: string[];
+}
+
+export interface FolderWorkflowSummary {
+  manifests: string[];
+  workflowCommands: string[];
+  languageCounts: Record<string, number>;
+  entrypoints: string[];
+  keyDirectories: string[];
+  purpose: ProjectPurposeSummary;
+  totalFilesScanned: number;
+  truncated: boolean;
+}
+
+export interface CratePackageNode {
+  name: string;
+  manifestPath: string;
+  kind: string;
+  dependencies: string[];
+  members: string[];
+}
+
+export interface SubsystemNode {
+  name: string;
+  role: string;
+  fileCount: number;
+  sampleFiles: string[];
+}
+
+export interface DependencyEdge {
+  from: string;
+  to: string;
+  reason: string;
+}
+
+export interface RepoGraph {
+  workspaceName: string;
+  packages: CratePackageNode[];
+  subsystems: SubsystemNode[];
+  entrypoints: string[];
+  readmeExcerpt: string | null;
+  edges: DependencyEdge[];
+  purpose: ProjectPurposeSummary;
+  languageCounts: Record<string, number>;
+  scannedFiles: string[];
+  totalFilesScanned: number;
+  truncated: boolean;
+}
+
+export interface SymbolDecl {
+  filePath: string;
+  line: number;
+  kind: string;
+  name: string;
+}
+
+export interface CodeMarker {
+  filePath: string;
+  line: number;
+  kind: string;
+  excerpt: string;
+}
+
+export interface ModuleGap {
+  filePath: string;
+  kind: string;
+  reason: string;
+  metric: number;
+}
+
+export interface SymbolIndex {
+  indexedFiles: number;
+  declarations: SymbolDecl[];
+  markers: CodeMarker[];
+  oversizedFiles: ModuleGap[];
+  thinStubs: ModuleGap[];
+  missingTests: ModuleGap[];
+  missingDocs: ModuleGap[];
+  truncated: boolean;
+}
+
+export interface ImprovementItem {
+  area: string;
+  evidence: string;
+  recommendation: string;
+}
+
+export interface DomainIdeaItem {
+  title: string;
+  targetArea: string;
+  rationale: string;
+}
+
+export interface AdvisorReport {
+  domain: string;
+  evidenceFixes: ImprovementItem[];
+  domainIdeas: DomainIdeaItem[];
+}
+
 type SettingsReply = { ok: boolean; message?: string; error?: string; snapshot: HostSnapshot };
 const workspace = <T>(op: string, fields: Record<string, unknown> = {}) =>
   invokeDesktop<T>('workspace_action', { action: { op, ...fields } });
 
 let requestSequence = 0;
 
+export interface ChatTurnReply {
+  ok: boolean;
+  reply: string;
+  affectedFiles: string[];
+  hasDiff: boolean;
+}
+
 export const hostBridge = {
   getSnapshot: () => invokeDesktop<HostSnapshot>('get_snapshot'),
   pickLocalFolder: () =>
     invokeDesktop<{ name: string; tree: DesktopEntry[] } | null>('pick_local_folder'),
   readLocalFile: (relativePath: string) => invokeDesktop<string>('read_local_file', { relativePath }),
+  scanProjectDiagnostics: (useLocalFolder = false) =>
+    invokeDesktop<ProjectScanReport>('scan_project_diagnostics', { useLocalFolder }),
   getReadiness: () => invokeDesktop<RuntimeReadiness>('runtime_readiness'),
   releaseReadinessSummary: () => invokeDesktop<ReleaseReadinessSummary>('release_readiness_summary'),
   lifecycle: (action: 'ON' | 'PAUSE' | 'RESUME' | 'SHUTDOWN') =>
@@ -141,12 +271,7 @@ export const hostBridge = {
     };
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      return await invokeDesktop<{
-        ok: boolean;
-        reply: string;
-        affectedFiles: string[];
-        hasDiff: boolean;
-      }>('handle_chat_message', { requestId, prompt, activeFilePath });
+      return await invokeDesktop<ChatTurnReply>('handle_chat_message', { requestId, prompt, activeFilePath });
     } finally {
       signal?.removeEventListener('abort', cancel);
     }

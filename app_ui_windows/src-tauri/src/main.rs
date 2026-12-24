@@ -25,6 +25,7 @@ fn main() {
             bridge::cancel_chat_message,
             bridge::pick_local_folder,
             bridge::read_local_file,
+            bridge::scan_project_diagnostics,
             bridge::get_batch_review,
             bridge::resolve_batch_review,
         ])

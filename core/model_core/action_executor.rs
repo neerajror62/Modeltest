@@ -16,14 +16,19 @@ use crate::edit_plan::{
 use crate::engine_runner::{
     collect_workspace_file_summary, prepare_turn_context_with_file, RunnerControlSignal,
 };
-use crate::folder_workflow_scanner::scan_workspace_workflow;
+use crate::folder_workflow_scanner::{
+    infer_project_purpose, scan_workspace_workflow, ProjectPurposeSummary,
+};
 use crate::grammar_guard::GrammarPolicy;
 use crate::hindi_locale::{detect_locale, ReplyLocale};
+use crate::improvement_advisor::{build_advisor_report, format_advisor_reply, AdvisorMode};
 use crate::intent_router::{validate_target_path, IntentContext, UserIntent};
 use crate::lang_rulebook::{describe_file_role, language_for_file, LanguageRulebook};
 use crate::language_detector::detect_language_spec;
 use crate::path_guard::{normalize_key, PathGuard};
 use crate::redactor::redact_text;
+use crate::repo_graph::{build_repo_graph, format_repo_graph_summary};
+use crate::symbol_index::build_symbol_index;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path};
@@ -711,7 +716,7 @@ fn execute_edit_batch(
     })
 }
 
-fn execute_verify_build(
+fn execute_check_summary(
     ctx: &ActionExecutionContext<'_>,
     original_prompt: &str,
 ) -> Result<ExecutedAction, String> {
@@ -818,11 +823,15 @@ fn execute_verify_build(
         files.iter().take(10).cloned().collect()
     };
 
+    let ws_prefix = format!("local_paths/workspaces/{}/", ctx.workspace.trim());
     let active_part = ctx
         .active_file
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace('\\', "/"));
+        .map(|s| {
+            let unix = s.replace('\\', "/");
+            unix.strip_prefix(&ws_prefix).unwrap_or(&unix).to_owned()
+        });
 
     let verification_line = if !issues.is_empty() {
         format!("Issues found in: {}.", issues.join(", "))
@@ -833,6 +842,22 @@ fn execute_verify_build(
         )
     } else {
         "Structure looks clean across the scanned workspace files.".to_owned()
+    };
+
+    let purpose = workflow
+        .as_ref()
+        .map(|w| w.purpose.clone())
+        .unwrap_or_else(|| infer_project_purpose(&files, &[], &[]));
+    let purpose_lead = format_purpose_lead_line(locale, &purpose);
+    let subsystems_note = if purpose.subsystems.is_empty() {
+        String::new()
+    } else {
+        let top: Vec<&str> = purpose.subsystems.iter().take(3).map(String::as_str).collect();
+        match locale {
+            ReplyLocale::HindiDevanagari => format!("\nमुख्य हिस्से: {}।", top.join("; ")),
+            ReplyLocale::Hinglish => format!("\nSubsystems: {}.", top.join("; ")),
+            ReplyLocale::English => format!("\nSubsystems: {}.", top.join("; ")),
+        }
     };
 
     let reply = match locale {
@@ -849,7 +874,7 @@ fn execute_verify_build(
                 "सभी जाँची गई फ़ाइलें व्यवस्थित दिख रही हैं।".to_owned()
             };
             format!(
-                "प्रोजेक्ट जाँच ({total_files} फ़ाइलें): मुख्य भाषाएँ: {main_langs}।{active_str} {status_hi}\nअगला कदम: किसी फ़ाइल को पढ़ने, बदलने, या नई फ़ाइल बनाने के लिए कहें।"
+                "{purpose_lead}{subsystems_note}\nप्रोजेक्ट जाँच ({total_files} फ़ाइलें): मुख्य भाषाएँ: {main_langs}।{active_str} {status_hi}\nअगला कदम: किसी फ़ाइल को पढ़ने, बदलने, या कंपाइल स्कैन चलाने के लिए कहें।"
             )
         }
         ReplyLocale::Hinglish => {
@@ -865,7 +890,7 @@ fn execute_verify_build(
                 "Scanned workspace files clean dikh rahi hain.".to_owned()
             };
             format!(
-                "Project check ({total_files} files): Main languages: {main_langs}.{active_str} {status_hg}\nNext: kisi file ko read/edit karne, nayi file banane, ya code search karne ko bolein."
+                "{purpose_lead}{subsystems_note}\nProject check ({total_files} files): Main languages: {main_langs}.{active_str} {status_hg}\nNext: kisi file ko read/edit karne, compile errors dekhne, ya nayi file banane ko bolein."
             )
         }
         ReplyLocale::English => {
@@ -874,10 +899,521 @@ fn execute_verify_build(
                 .map(|p| format!(" Open file: {p}."))
                 .unwrap_or_default();
             format!(
-                "Project check ({total_files} file{}): Main languages: {main_langs}.{active_str} {verification_line}\nNext: ask me to read or edit any file, search for symbols, or create a new file.",
+                "{purpose_lead}{subsystems_note}\nProject check ({total_files} file{}): Main languages: {main_langs}.{active_str} {verification_line}\nNext: ask me to read or edit any file, search for symbols, or run a compile scan.",
                 if total_files == 1 { "" } else { "s" }
             )
         }
+    };
+
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn format_purpose_lead_line(locale: ReplyLocale, purpose: &ProjectPurposeSummary) -> String {
+    let name_label = if purpose.manifest_names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({})",
+            purpose
+                .manifest_names
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let notes_suffix = purpose
+        .readme_excerpt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| match locale {
+            ReplyLocale::HindiDevanagari => format!(" विवरण: {s}"),
+            ReplyLocale::Hinglish => format!(" Notes: {s}"),
+            ReplyLocale::English => String::new(),
+        })
+        .unwrap_or_default();
+
+    match locale {
+        ReplyLocale::English => purpose.summary_line.clone(),
+        ReplyLocale::Hinglish => {
+            let base = match purpose.primary_domain.as_str() {
+                "video-editor" => format!(
+                    "Yeh project{name_label} ek video editing aur media processing engine hai (decoding, timeline tracks, GPU/frame rendering, audio/subtitles, aur media export ke liye)."
+                ),
+                "ai-workbench" => format!(
+                    "Yeh project{name_label} ek local-first AI coding workbench hai jisme Rust core (inference, security, diagnostics) aur Tauri + React multi-pane IDE hai."
+                ),
+                "compiler-tooling" => format!(
+                    "Yeh project{name_label} ek compiler aur static-analysis codebase hai jo code parse karke syntax aur errors check karta hai."
+                ),
+                "ui-app" => format!(
+                    "Yeh project{name_label} ek interactive desktop/web UI application hai jo modular components aur host bridge par chalta hai."
+                ),
+                "mobile-android" => format!(
+                    "Yeh project{name_label} ek Android/JVM application hai jisme Gradle build targets aur native/platform modules hain."
+                ),
+                "game-engine" => format!(
+                    "Yeh project{name_label} ek 3D/game simulation engine hai jo scenes, shaders/rendering, aur frame updates handle karta hai."
+                ),
+                "cli-tool" => format!(
+                    "Yeh project{name_label} ek command-line developer tool hai jo subcommands aur automated workflows chalata hai."
+                ),
+                "backend-service" => format!(
+                    "Yeh project{name_label} ek backend service hai jo API routes, validation, aur data operations handle karti hai."
+                ),
+                "workspace-config" => format!(
+                    "Yeh workspace{name_label} project configuration, graph metadata, aur workspace rules store karta hai."
+                ),
+                _ => format!(
+                    "Yeh project{name_label} ek software codebase hai jisme modular source files aur manifests hain."
+                ),
+            };
+            format!("{base}{notes_suffix}")
+        }
+        ReplyLocale::HindiDevanagari => {
+            let base = match purpose.primary_domain.as_str() {
+                "video-editor" => format!(
+                    "यह प्रोजेक्ट{name_label} एक वीडियो एडिटिंग और मीडिया प्रोसेसिंग इंजन है (डिकोडिंग, टाइमलाइन एडिटिंग, GPU/फ़्रेम रेंडरिंग, ऑडियो/सबटाइटल और एक्सपोर्ट के लिए)।"
+                ),
+                "ai-workbench" => format!(
+                    "यह प्रोजेक्ट{name_label} एक लोकल-फ़र्स्ट AI कोडिंग वर्कबेंच है जिसमें Rust कोर और Tauri + React UI शामिल है।"
+                ),
+                "compiler-tooling" => format!(
+                    "यह प्रोजेक्ट{name_label} एक कंपाइलर/स्टैटिक-एनालिसिस कोडबेस है जो सोर्स कोड पार्स करके सिंटैक्स व एरर जाँचता है।"
+                ),
+                "ui-app" => format!(
+                    "यह प्रोजेक्ट{name_label} एक इंटरैक्टिव डेस्कटॉप/वेब UI एप्लिकेशन है।"
+                ),
+                "mobile-android" => format!(
+                    "यह प्रोजेक्ट{name_label} एक Android/JVM एप्लिकेशन है जिसमें Gradle बिल्ड और नेटिव मॉड्यूल हैं।"
+                ),
+                "game-engine" => format!(
+                    "यह प्रोजेक्ट{name_label} एक 3D/गेम सिमुलेशन इंजन है।"
+                ),
+                "cli-tool" => format!(
+                    "यह प्रोजेक्ट{name_label} एक कमांड-लाइन डेवलपर टूल है।"
+                ),
+                "backend-service" => format!(
+                    "यह प्रोजेक्ट{name_label} एक बैकएंड सर्विस है।"
+                ),
+                "workspace-config" => format!(
+                    "यह कार्यक्षेत्र{name_label} प्रोजेक्ट कॉन्फ़िगरेशन और नियम सहेजता है।"
+                ),
+                _ => format!("यह प्रोजेक्ट{name_label} एक सॉफ़्टवेयर कोडबेस है।"),
+            };
+            format!("{base}{notes_suffix}")
+        }
+    }
+}
+
+fn collect_key_directories(files: &[String]) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let priority = [
+        "src-tauri",
+        "crates",
+        "app_ui_windows",
+        "core",
+        "src",
+        "app",
+        "packages",
+        "tests",
+    ];
+    for p in priority {
+        if files.iter().any(|f| {
+            let norm = f.replace('\\', "/");
+            norm.starts_with(&format!("{p}/")) || norm.contains(&format!("/{p}/"))
+        }) && !dirs.iter().any(|d| d == p)
+        {
+            dirs.push(p.to_owned());
+        }
+    }
+    for f in files {
+        let norm = f.replace('\\', "/");
+        if let Some((top, _)) = norm.split_once('/') {
+            if !top.is_empty() && !dirs.iter().any(|d| d == top) && dirs.len() < 8 {
+                dirs.push(top.to_owned());
+            }
+        }
+    }
+    dirs
+}
+
+fn describe_build_test_flow(
+    ctx: &ActionExecutionContext<'_>,
+    files: &[String],
+    manifests: &[String],
+) -> Vec<String> {
+    let mut flow = Vec::new();
+    let ws_root = managed_workspace(ctx.guard, ctx.root, ctx.workspace).ok();
+
+    let has_manifest = |name: &str| {
+        manifests.iter().chain(files.iter()).any(|p| {
+            p.replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b.eq_ignore_ascii_case(name))
+        })
+    };
+
+    let has_src_tauri = files
+        .iter()
+        .any(|f| f.replace('\\', "/").contains("src-tauri/"));
+    let has_crates = files
+        .iter()
+        .any(|f| f.replace('\\', "/").starts_with("crates/") || f.contains("/crates/"));
+    let has_ui_win = files
+        .iter()
+        .any(|f| f.replace('\\', "/").starts_with("app_ui_windows/"));
+
+    if has_manifest("Cargo.toml") {
+        let mut is_cargo_ws = has_crates;
+        if let Some(ws) = &ws_root {
+            for rel in manifests.iter().filter(|m| m.to_ascii_lowercase().ends_with("cargo.toml")) {
+                if let Ok(full) = checked_target(ctx.guard, ctx.root, ws, rel) {
+                    if let Ok(txt) = read_text(&full, 64 * 1024) {
+                        if txt.contains("[workspace]") {
+                            is_cargo_ws = true;
+                        }
+                    }
+                }
+            }
+        }
+        if has_src_tauri {
+            flow.push("Rust backend + Tauri desktop bridge (typecheck/compile & unit tests via Cargo)".to_owned());
+        } else if is_cargo_ws {
+            flow.push("Cargo workspace (multi-crate build checks & unit tests)".to_owned());
+        } else {
+            flow.push("Rust Cargo package (build checks & unit tests)".to_owned());
+        }
+    }
+
+    if has_manifest("package.json") {
+        let mut script_names: Vec<String> = Vec::new();
+        if let Some(ws) = &ws_root {
+            for rel in manifests.iter().filter(|m| m.to_ascii_lowercase().ends_with("package.json")) {
+                if let Ok(full) = checked_target(ctx.guard, ctx.root, ws, rel) {
+                    if let Ok(txt) = read_text(&full, 64 * 1024) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if let Some(scripts) = val.get("scripts").and_then(|s| s.as_object()) {
+                                for key in ["dev", "build", "lint", "test", "typecheck"] {
+                                    if scripts.contains_key(key)
+                                        && !script_names.iter().any(|k| k == key)
+                                    {
+                                        script_names.push(key.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let scope = if has_ui_win {
+            "Frontend UI (`app_ui_windows`)"
+        } else {
+            "Node/TypeScript bundle"
+        };
+        if script_names.is_empty() {
+            flow.push(format!("{scope} managed via `package.json`"));
+        } else {
+            flow.push(format!(
+                "{scope} scripts in `package.json` ({})",
+                script_names.join(", ")
+            ));
+        }
+    }
+
+    if manifests
+        .iter()
+        .chain(files.iter())
+        .any(|m| m.to_ascii_lowercase().contains("build.gradle"))
+    {
+        flow.push("Android/JVM project built & tested via Gradle (`build.gradle*`)".to_owned());
+    }
+
+    if has_manifest("CMakeLists.txt") {
+        flow.push("C/C++ targets configured & built via `CMakeLists.txt`".to_owned());
+    }
+
+    if has_manifest("pyproject.toml") || has_manifest("requirements.txt") {
+        flow.push("Python project verified via module compilation/tests".to_owned());
+    }
+
+    if has_manifest("go.mod") {
+        flow.push("Go module built & tested via `go.mod`".to_owned());
+    }
+
+    if flow.is_empty() {
+        flow.push("File-level inspection, syntax checks, and staged workspace diffs".to_owned());
+    }
+    flow
+}
+
+fn execute_learn_workflow(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+) -> Result<ExecutedAction, String> {
+    let files = collect_workspace_file_summary(ctx.guard, ctx.root, ctx.workspace);
+    let workflow = scan_workspace_workflow(ctx.guard, ctx.root, ctx.workspace).ok();
+    let locale = detect_locale(original_prompt);
+
+    if files.is_empty() && workflow.as_ref().is_none_or(|w| w.total_files_scanned == 0) {
+        let reply = match locale {
+            ReplyLocale::HindiDevanagari => "अभी कोई प्रोजेक्ट फ़ोल्डर या फ़ाइलें लोड नहीं हैं। बाईं ओर से फ़ोल्डर खोलें या नई फ़ाइल बनाएँ।",
+            ReplyLocale::Hinglish => "Abhi koi project folder ya files load nahi hain. Left side se Open Folder karke folder kholein ya nayi file banayein.",
+            ReplyLocale::English => "No project folder or files are loaded yet. Open a folder from the Explorer or create a file so I can inspect the project.",
+        };
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: reply.to_owned(),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    }
+
+    let mut lang_counts: std::collections::BTreeMap<String, usize> = workflow
+        .as_ref()
+        .map(|w| w.language_counts.clone())
+        .unwrap_or_default();
+    let mut manifests: Vec<String> = workflow
+        .as_ref()
+        .map(|w| w.manifests.clone())
+        .unwrap_or_default();
+    let mut entrypoints: Vec<String> = workflow
+        .as_ref()
+        .map(|w| w.entrypoints.clone())
+        .unwrap_or_default();
+
+    for rel in &files {
+        let spec = detect_language_spec(rel);
+        if workflow.as_ref().is_none_or(|w| w.language_counts.is_empty()) {
+            *lang_counts.entry(spec.language.to_owned()).or_insert(0) += 1;
+        }
+        let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_ascii_lowercase();
+        let is_manifest = matches!(
+            base.as_str(),
+            "cargo.toml"
+                | "package.json"
+                | "tsconfig.json"
+                | "cmakelists.txt"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | "pyproject.toml"
+                | "go.mod"
+        );
+        if is_manifest && !manifests.contains(rel) && manifests.len() < 12 {
+            manifests.push(rel.clone());
+        }
+        if matches!(
+            base.as_str(),
+            "main.rs" | "lib.rs" | "app.tsx" | "main.tsx" | "index.ts" | "index.html"
+        ) && !entrypoints.contains(rel)
+            && entrypoints.len() < 10
+        {
+            entrypoints.push(rel.clone());
+        }
+    }
+
+    let total_files = workflow
+        .as_ref()
+        .map(|w| w.total_files_scanned)
+        .filter(|&n| n > 0)
+        .unwrap_or(files.len());
+
+    let mut lang_pairs: Vec<(String, usize)> = lang_counts.into_iter().collect();
+    lang_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let langs_text = if lang_pairs.is_empty() {
+        "plain-text".to_owned()
+    } else {
+        lang_pairs
+            .iter()
+            .take(5)
+            .map(|(l, c)| format!("{l} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let key_dirs = collect_key_directories(&files);
+    let dirs_text = if key_dirs.is_empty() {
+        "workspace root".to_owned()
+    } else {
+        key_dirs.join(", ")
+    };
+    let manifests_text = if manifests.is_empty() {
+        "none detected".to_owned()
+    } else {
+        manifests.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+    };
+    let entry_text = if entrypoints.is_empty() {
+        "none detected".to_owned()
+    } else {
+        entrypoints.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+    };
+    let flow_steps = describe_build_test_flow(ctx, &files, &manifests);
+    let purpose = workflow
+        .as_ref()
+        .map(|w| w.purpose.clone())
+        .unwrap_or_else(|| infer_project_purpose(&files, &[], &entrypoints));
+    let purpose_lead = format_purpose_lead_line(locale, &purpose);
+    let subsystems_text = if purpose.subsystems.is_empty() {
+        "modular workspace files".to_owned()
+    } else {
+        purpose.subsystems.join("; ")
+    };
+
+    let reply = match locale {
+        ReplyLocale::HindiDevanagari => format!(
+            "{purpose_lead}\n- मुख्य हिस्से: {subsystems_text}\n- डेटा प्रवाह: {}\n- मुख्य फ़ोल्डर: {dirs_text}\n- भाषाएँ ({total_files} फ़ाइलें): {langs_text}\n- मैनिफ़ेस्ट: {manifests_text}\n- एंट्रीपॉइंट: {entry_text}\n- बिल्ड/टेस्ट प्रवाह: {}\nअगला कदम: किसी मॉड्यूल को पढ़ने, बदलने या कंपाइल स्कैन चलाने को कहें।",
+            purpose.data_flow,
+            flow_steps.join("; ")
+        ),
+        ReplyLocale::Hinglish => format!(
+            "{purpose_lead}\n- Subsystems: {subsystems_text}\n- Data flow: {}\n- Key folders: {dirs_text}\n- Languages ({total_files} files): {langs_text}\n- Manifests: {manifests_text}\n- Entrypoints: {entry_text}\n- Build & test flow: {}\nNext: kisi subsystem/file ko read karne, edit karne, ya compile scan chalane ko bolein.",
+            purpose.data_flow,
+            flow_steps.join("; ")
+        ),
+        ReplyLocale::English => format!(
+            "{purpose_lead}\n- Subsystems: {subsystems_text}\n- Data flow: {}\n- Key folders ({total_files} file{}): {dirs_text}\n- Languages: {langs_text}\n- Manifests: {manifests_text}\n- Entrypoints: {entry_text}\n- Build & test flow: {}\nNext: ask to inspect any subsystem, search a symbol, or run a compile scan.",
+            purpose.data_flow,
+            if total_files == 1 { "" } else { "s" },
+            flow_steps.join("; ")
+        ),
+    };
+
+    let mut affected = Vec::new();
+    for m in manifests.into_iter().chain(entrypoints.into_iter()) {
+        if !affected.contains(&m) && affected.len() < 12 {
+            affected.push(m);
+        }
+    }
+    if affected.is_empty() {
+        affected = files.into_iter().take(8).collect();
+    }
+
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn execute_compile_diagnostics(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+) -> Result<ExecutedAction, String> {
+    let report = crate::project_scanner::scan_workspace(ctx.guard, ctx.root, ctx.workspace)?;
+    let locale = detect_locale(original_prompt);
+
+    if report.scanned_files == 0 {
+        let reply = match locale {
+            ReplyLocale::HindiDevanagari => "स्कैन करने के लिए कोई प्रोजेक्ट फ़ाइल नहीं मिली। पहले फ़ोल्डर खोलें या फ़ाइल बनाएँ।",
+            ReplyLocale::Hinglish => "Scan karne ke liye koi project file nahi mili. Pehle folder kholein ya file banayein.",
+            ReplyLocale::English => "No project files were found to scan. Open a folder or create files first.",
+        };
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: reply.to_owned(),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    }
+
+    let mut affected = Vec::new();
+    for item in report.errors.iter().chain(report.unresolved.iter()) {
+        if !affected.contains(&item.file_path) && affected.len() < 15 {
+            affected.push(item.file_path.clone());
+        }
+    }
+
+    let reply = if report.total_issues() == 0 {
+        match locale {
+            ReplyLocale::HindiDevanagari => format!(
+                "प्रोजेक्ट स्कैन पूरा हुआ ({} फ़ाइलें जाँची गईं): कोई सिंटैक्स एरर या अनसुलझा रेफ़रेंस नहीं मिला।",
+                report.scanned_files
+            ),
+            ReplyLocale::Hinglish => format!(
+                "Compile scan complete ({} files checked): koi syntax error ya unresolved reference nahi mila.",
+                report.scanned_files
+            ),
+            ReplyLocale::English => format!(
+                "Compile scan complete ({} file{} checked): no syntax errors or unresolved references found.",
+                report.scanned_files,
+                if report.scanned_files == 1 { "" } else { "s" }
+            ),
+        }
+    } else {
+        let mut sections = Vec::new();
+        let header = match locale {
+            ReplyLocale::HindiDevanagari => format!(
+                "प्रोजेक्ट स्कैन ({} फ़ाइलें): {} त्रुटियाँ, {} अनसुलझे आइटम।",
+                report.scanned_files,
+                report.errors.len(),
+                report.unresolved.len()
+            ),
+            ReplyLocale::Hinglish => format!(
+                "Compile scan ({} files): {} error(s), {} unresolved item(s).",
+                report.scanned_files,
+                report.errors.len(),
+                report.unresolved.len()
+            ),
+            ReplyLocale::English => format!(
+                "Compile scan ({} file{} checked): {} error{}, {} unresolved.",
+                report.scanned_files,
+                if report.scanned_files == 1 { "" } else { "s" },
+                report.errors.len(),
+                if report.errors.len() == 1 { "" } else { "s" },
+                report.unresolved.len()
+            ),
+        };
+        sections.push(header);
+
+        if !report.errors.is_empty() {
+            sections.push("Errors:".to_owned());
+            for diag in report.errors.iter().take(12) {
+                sections.push(format!("- {}:{} — {}", diag.file_path, diag.line, diag.reason));
+            }
+            if report.errors.len() > 12 {
+                sections.push(format!("- ...and {} more error(s)", report.errors.len() - 12));
+            }
+        }
+        if !report.unresolved.is_empty() {
+            sections.push("Unresolved:".to_owned());
+            for diag in report.unresolved.iter().take(12) {
+                sections.push(format!("- {}:{} — {}", diag.file_path, diag.line, diag.reason));
+            }
+            if report.unresolved.len() > 12 {
+                sections.push(format!(
+                    "- ...and {} more unresolved item(s)",
+                    report.unresolved.len() - 12
+                ));
+            }
+        }
+        sections.join("\n")
     };
 
     Ok(ExecutedAction {
@@ -902,8 +1438,9 @@ fn execute_answer_only(ctx: &ActionExecutionContext<'_>, prompt: &str) -> Result
         prompt,
     )?;
     let files = collect_workspace_file_summary(ctx.guard, ctx.root, ctx.workspace);
-    let reply = crate::chat_bridge::scoped_conversational_reply(
+    let reply = crate::chat_bridge::scoped_conversational_reply_with_workspace(
         prompt,
+        Some(ctx.workspace),
         ctx.active_file,
         ctx.active_lang,
         &files,
@@ -912,6 +1449,84 @@ fn execute_answer_only(ctx: &ActionExecutionContext<'_>, prompt: &str) -> Result
         result: ActionResult {
             reply,
             affected_files: Vec::new(),
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn execute_improve_or_brainstorm(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+    mode: AdvisorMode,
+) -> Result<ExecutedAction, String> {
+    let locale = detect_locale(original_prompt);
+    let graph = build_repo_graph(ctx.guard, ctx.root, ctx.workspace)?;
+    let index = build_symbol_index(ctx.guard, ctx.root, ctx.workspace)?;
+    let report = build_advisor_report(&graph, &index);
+    let reply = format_advisor_reply(&report, locale, mode);
+
+    let mut affected = Vec::new();
+    for marker in &index.markers {
+        if !affected.contains(&marker.file_path) && affected.len() < 12 {
+            affected.push(marker.file_path.clone());
+        }
+    }
+    for gap in index
+        .thin_stubs
+        .iter()
+        .chain(index.missing_tests.iter())
+        .chain(index.oversized_files.iter())
+    {
+        if !affected.contains(&gap.file_path) && affected.len() < 12 {
+            affected.push(gap.file_path.clone());
+        }
+    }
+    for extra in graph.entrypoints.iter().chain(graph.scanned_files.iter()) {
+        if !affected.contains(extra) && affected.len() < 12 {
+            affected.push(extra.clone());
+        }
+    }
+
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn execute_deep_explain(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+) -> Result<ExecutedAction, String> {
+    let locale = detect_locale(original_prompt);
+    let graph = build_repo_graph(ctx.guard, ctx.root, ctx.workspace)?;
+    let index = build_symbol_index(ctx.guard, ctx.root, ctx.workspace)?;
+    let reply = format_repo_graph_summary(&graph, Some(&index), locale);
+
+    let mut affected = Vec::new();
+    for pkg in &graph.packages {
+        if !affected.contains(&pkg.manifest_path) && affected.len() < 12 {
+            affected.push(pkg.manifest_path.clone());
+        }
+    }
+    for entry in graph.entrypoints.iter().chain(graph.scanned_files.iter()) {
+        if !affected.contains(entry) && affected.len() < 12 {
+            affected.push(entry.clone());
+        }
+    }
+
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
             has_diff: false,
         },
         diffs: Vec::new(),
@@ -935,7 +1550,16 @@ pub fn execute_intent_detailed(
             execute_edit_single_file(ctx, path, instruction)
         }
         UserIntent::EditBatch { goal } => execute_edit_batch(ctx, goal),
-        UserIntent::VerifyBuild => execute_verify_build(ctx, original_prompt),
+        UserIntent::CheckSummary => execute_check_summary(ctx, original_prompt),
+        UserIntent::CompileDiagnostics => execute_compile_diagnostics(ctx, original_prompt),
+        UserIntent::LearnWorkflow => execute_learn_workflow(ctx, original_prompt),
+        UserIntent::ImproveProject => {
+            execute_improve_or_brainstorm(ctx, original_prompt, AdvisorMode::Improve)
+        }
+        UserIntent::IdeaBrainstorm => {
+            execute_improve_or_brainstorm(ctx, original_prompt, AdvisorMode::Brainstorm)
+        }
+        UserIntent::DeepExplain => execute_deep_explain(ctx, original_prompt),
     }
 }
 
@@ -1008,9 +1632,23 @@ mod tests {
         assert!(!search.has_diff);
         assert!(search.reply.contains("src/lib.rs:1"));
 
-        let build = execute_intent(&UserIntent::VerifyBuild, &ctx, "").unwrap();
+        let build = execute_intent(&UserIntent::CheckSummary, &ctx, "check this project").unwrap();
         assert!(!build.has_diff);
         assert!(!build.affected_files.is_empty());
+
+        let workflow = execute_intent(
+            &UserIntent::LearnWorkflow,
+            &ctx,
+            "learn this project workflow",
+        )
+        .unwrap();
+        assert!(!workflow.has_diff);
+        assert!(workflow.reply.contains("rust"));
+        assert!(workflow.reply.contains("src/lib.rs") || workflow.reply.contains("src/main.rs"));
+
+        let diag = execute_intent(&UserIntent::CompileDiagnostics, &ctx, "compile").unwrap();
+        assert!(!diag.has_diff);
+        assert!(diag.reply.contains("Compile scan"));
     }
 
     #[test]
@@ -1074,5 +1712,38 @@ mod tests {
         assert!(batch.result.has_diff);
         assert!(batch.pending_batch.is_some());
         assert!(batch.result.affected_files.len() >= 2);
+    }
+
+    #[test]
+    fn executes_improve_brainstorm_and_deep_explain_with_evidence() {
+        let (temp, guard) = setup_workspace();
+        let ws = temp.path().join("local_paths/workspaces/demo");
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn greet() -> i32 { 1 }\npub fn helper() {\n    // TODO: optimize lookup\n}\n",
+        )
+        .unwrap();
+        let ctx = exec_ctx(&guard, temp.path(), &[]);
+
+        let improve = execute_intent(
+            &UserIntent::ImproveProject,
+            &ctx,
+            "How can I improve this project?",
+        )
+        .unwrap();
+        assert!(!improve.has_diff);
+        assert!(improve.reply.contains("1. Evidence-Based Fixes & Improvements:"));
+        assert!(improve.reply.contains("2. Domain-Aware Ideas:"));
+        assert!(improve.reply.contains("src/lib.rs:3"));
+
+        let deep = execute_intent(&UserIntent::DeepExplain, &ctx, "deep explain").unwrap();
+        assert!(!deep.has_diff);
+        assert!(deep.reply.contains("Architecture & Repo Graph"));
+        assert!(deep.reply.contains("demo"));
     }
 }

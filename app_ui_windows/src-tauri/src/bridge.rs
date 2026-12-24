@@ -20,8 +20,10 @@ use winengine_core::{
         run_chat_generation_with_file, run_scoped_batch_generation, BatchDraftScope,
         RunnerControlSignal,
     },
+    hindi_locale::normalize_for_intent_routing,
     intent_router::{parse_user_intent, IntentContext, UserIntent},
     path_guard::PathGuard,
+    project_scanner::{scan_folder, scan_workspace, ProjectScanReport},
     runtime_self_check::{readiness_check, EmbeddedRuntime, Readiness},
     sampling_engine::SamplingConfig,
     smoke_runner::{run_offline_smoke, BridgeSources},
@@ -479,8 +481,9 @@ pub async fn handle_chat_message(
         }
 
         let workspace_files = collect_workspace_file_summary(&guard, root, &workspace);
+        let normalized_prompt = normalize_for_intent_routing(prompt);
         let intent = match parse_user_intent(
-            prompt,
+            &normalized_prompt,
             &IntentContext {
                 guard: &guard,
                 workspace_root: Some(root),
@@ -911,6 +914,26 @@ pub fn read_local_file(
         return Err("This file cannot be opened in the editor.".into());
     }
     Ok(text)
+}
+
+#[tauri::command]
+pub fn scan_project_diagnostics(
+    state: tauri::State<HostState>,
+    use_local_folder: Option<bool>,
+) -> Result<ProjectScanReport, String> {
+    if use_local_folder.unwrap_or(false) {
+        let folder = state
+            .local_folder
+            .lock()
+            .map_err(|_| "Could not access the selected folder.")?;
+        if let Some(root) = folder.as_deref() {
+            let guard = local_folder_guard(&state, root);
+            return scan_folder(&guard, root, root);
+        }
+    }
+    let guard = state.guard();
+    let (workspace, _) = active(&state.workspace_root, &guard)?;
+    scan_workspace(&guard, &state.workspace_root, &workspace)
 }
 
 #[derive(Serialize)]

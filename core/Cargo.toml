@@ -2,7 +2,7 @@
 name = "winengine-core"
 version = "1.0.0"
 edition = "2021"
-description = "Local-first, low-RAM modular AI coding engine core (through Phase 28)"
+description = "Local-first, low-RAM modular AI coding engine core (through Phase 30)"
 
 [lib]
 name = "winengine_core"
