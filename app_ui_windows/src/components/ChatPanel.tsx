@@ -149,7 +149,7 @@ export function ChatPanel({ activeFilePath, onSend, onViewChanges, compact = fal
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center text-center">
             <p className="max-w-sm text-xs text-zinc-400">
-              Send a message to interact with the active workspace. Use the top-right On button to start the engine.
+              Ask what the loaded project does, explore its workflow, or type /help. Use the top-right On button to start the engine.
             </p>
           </div>
         ) : (

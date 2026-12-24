@@ -221,7 +221,7 @@ pub fn build_execution_plan(
                 blocked_reason: None,
             }
         }
-        Ok(UserIntent::VerifyBuild) => {
+        Ok(UserIntent::CheckSummary) => {
             if let Some(wf) = workflow {
                 for lang in wf.language_counts.keys().take(4) {
                     push_unique_lang(&mut detected_languages, lang);
@@ -232,18 +232,138 @@ pub fn build_execution_plan(
             }
             ExecutionPlan {
                 goal,
-                intent_kind: "verify_build".to_owned(),
+                intent_kind: "check_summary".to_owned(),
                 detected_languages,
                 target_files,
                 steps: vec![
-                    "Run pre-compile partition & path checks.".to_owned(),
-                    "Verify touched/project source files with language coding rules and report pass/fail summary.".to_owned(),
+                    "Collect allowed workspace files, languages, and active file context.".to_owned(),
+                    "Run concise health summary checks and report next steps.".to_owned(),
                 ],
                 requires_backup: false,
                 plan_only,
                 blocked_reason: None,
             }
         }
+        Ok(UserIntent::CompileDiagnostics) => {
+            if let Some(wf) = workflow {
+                for lang in wf.language_counts.keys().take(4) {
+                    push_unique_lang(&mut detected_languages, lang);
+                }
+                for entry in wf.entrypoints.iter().take(4) {
+                    target_files.push(entry.clone());
+                }
+            }
+            ExecutionPlan {
+                goal,
+                intent_kind: "compile_diagnostics".to_owned(),
+                detected_languages,
+                target_files,
+                steps: vec![
+                    "Scan allowed workspace files for syntax/delimiter imbalances and manifest issues.".to_owned(),
+                    "Group unresolved imports, missing modules, and TODO markers by file and line.".to_owned(),
+                ],
+                requires_backup: false,
+                plan_only,
+                blocked_reason: None,
+            }
+        }
+        Ok(UserIntent::LearnWorkflow) => {
+            if let Some(wf) = workflow {
+                for lang in wf.language_counts.keys().take(4) {
+                    push_unique_lang(&mut detected_languages, lang);
+                }
+                for manifest in wf.manifests.iter().take(4) {
+                    target_files.push(manifest.clone());
+                }
+                for entry in wf.entrypoints.iter().take(4) {
+                    if !target_files.contains(entry) {
+                        target_files.push(entry.clone());
+                    }
+                }
+            }
+            ExecutionPlan {
+                goal,
+                intent_kind: "learn_workflow".to_owned(),
+                detected_languages,
+                target_files,
+                steps: vec![
+                    "Inspect project manifests, key directories, and entrypoints under workspace rules.".to_owned(),
+                    "Summarize detected stack, structure, and build/test flow in plain language.".to_owned(),
+                ],
+                requires_backup: false,
+                plan_only,
+                blocked_reason: None,
+            }
+        }
+        Ok(UserIntent::ImproveProject | UserIntent::IdeaBrainstorm) => {
+            if let Some(wf) = workflow {
+                for lang in wf.language_counts.keys().take(4) {
+                    push_unique_lang(&mut detected_languages, lang);
+                }
+                for manifest in wf.manifests.iter().take(4) {
+                    target_files.push(manifest.clone());
+                }
+            }
+            let kind = if matches!(intent, Ok(UserIntent::IdeaBrainstorm)) {
+                "idea_brainstorm"
+            } else {
+                "improve_project"
+            };
+            ExecutionPlan {
+                goal,
+                intent_kind: kind.to_owned(),
+                detected_languages,
+                target_files,
+                steps: vec![
+                    "Build bounded RepoGraph and lightweight SymbolIndex under PathGuard.".to_owned(),
+                    "Emit evidence-based code improvements and domain-aware ideas in two separated sections.".to_owned(),
+                ],
+                requires_backup: false,
+                plan_only,
+                blocked_reason: None,
+            }
+        }
+        Ok(UserIntent::DeepExplain) => {
+            if let Some(wf) = workflow {
+                for lang in wf.language_counts.keys().take(4) {
+                    push_unique_lang(&mut detected_languages, lang);
+                }
+                for manifest in wf.manifests.iter().take(4) {
+                    target_files.push(manifest.clone());
+                }
+                for entry in wf.entrypoints.iter().take(4) {
+                    if !target_files.contains(entry) {
+                        target_files.push(entry.clone());
+                    }
+                }
+            }
+            ExecutionPlan {
+                goal,
+                intent_kind: "deep_explain".to_owned(),
+                detected_languages,
+                target_files,
+                steps: vec![
+                    "Scan crates/packages, subsystems, entrypoints, and cross-module edges via RepoGraph.".to_owned(),
+                    "Attach SymbolIndex declaration and health summary cleanly.".to_owned(),
+                ],
+                requires_backup: false,
+                plan_only,
+                blocked_reason: None,
+            }
+        }
+        Ok(UserIntent::SelfAudit) => ExecutionPlan {
+            goal,
+            intent_kind: "self_audit".to_owned(),
+            detected_languages,
+            target_files,
+            steps: vec![
+                "Inspect bounded local ROM learned-patterns store (with frozen quantized base weights).".to_owned(),
+                "Summarize typo memory, compile/review feedback counts, and quarantine gate status in plain language.".to_owned(),
+            ],
+            requires_backup: false,
+            plan_only,
+            blocked_reason: None,
+        },
         Ok(UserIntent::AnswerOnly) => {
             if let Some(wf) = workflow {
                 for lang in wf.language_counts.keys().take(4) {

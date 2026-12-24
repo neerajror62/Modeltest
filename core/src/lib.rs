@@ -1,4 +1,4 @@
-//! `winengine-core`: Local-first, low-RAM modular AI coding engine (Phases 0–28).
+//! `winengine-core`: Local-first, low-RAM modular AI coding engine (Phases 0–30).
 //! Strictly Rust with zero TypeScript inside `core/`.
 
 #[path = "../security/path_guard.rs"]
@@ -27,6 +27,8 @@ pub mod partition_pool;
 pub mod watchdog;
 #[path = "../compiler/error_normalizer.rs"]
 pub mod error_normalizer;
+#[path = "../compiler/project_scanner.rs"]
+pub mod project_scanner;
 
 #[path = "../terminal/command_allowlist.rs"]
 pub mod command_allowlist;
@@ -179,6 +181,14 @@ pub mod folder_workflow_scanner;
 pub mod plan_first_planner;
 #[path = "../model_core/hindi_locale.rs"]
 pub mod hindi_locale;
+#[path = "../model_core/repo_graph.rs"]
+pub mod repo_graph;
+#[path = "../model_core/symbol_index.rs"]
+pub mod symbol_index;
+#[path = "../model_core/improvement_advisor.rs"]
+pub mod improvement_advisor;
+#[path = "../model_core/self_improvement.rs"]
+pub mod self_improvement;
 
 #[path = "../batch_edit/edit_plan.rs"]
 pub mod edit_plan;

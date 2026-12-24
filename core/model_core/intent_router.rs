@@ -14,7 +14,13 @@ pub enum UserIntent {
     CreateFile { path: String, goal: String },
     EditSingleFile { path: String, instruction: String },
     EditBatch { goal: String },
-    VerifyBuild,
+    CheckSummary,
+    CompileDiagnostics,
+    LearnWorkflow,
+    ImproveProject,
+    IdeaBrainstorm,
+    DeepExplain,
+    SelfAudit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +278,484 @@ fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
         .any(|word| word == phrase)
 }
 
-fn is_verify_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> bool {
+/// Question-First Guard: prevents how-to, advice, or question prompts from triggering
+/// `CreateFile` or workspace mutations even if they mention `create`, `make`, `new`, or `banao`.
+pub fn is_question_or_howto_prompt(trimmed: &str, lower: &str) -> bool {
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return true;
+    }
+
+    let starts_with_question = [
+        "how ",
+        "how's ",
+        "what ",
+        "what's ",
+        "whats ",
+        "why ",
+        "when ",
+        "where ",
+        "which ",
+        "who ",
+        "can i ",
+        "can we ",
+        "could i ",
+        "could we ",
+        "should i ",
+        "would you ",
+        "kaise ",
+        "kya ",
+        "kyu ",
+        "kyon ",
+        "guide ",
+        "steps ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix));
+
+    if starts_with_question {
+        return true;
+    }
+
+    let question_words = [
+        "how", "what", "why", "kaise", "kya", "kyu", "kyon", "batao", "batayein", "bataiye",
+        "guide", "steps", "tarika", "tareeka",
+    ];
+    let question_phrases = [
+        "how can i",
+        "how i can",
+        "how i cane",
+        "how do i",
+        "how does",
+        "how to",
+        "step by step",
+        "steps to",
+        "steps for",
+    ];
+    let hindi_markers = ["कैसे", "क्या", "क्यों", "बताओ", "बताइए", "गाइड", "तरीका"];
+
+    question_phrases.iter().any(|p| lower.contains(p))
+        || question_words.iter().any(|w| contains_word_phrase(lower, w))
+        || hindi_markers.iter().any(|h| trimmed.contains(h))
+}
+
+fn is_self_audit_request(trimmed: &str, lower: &str) -> bool {
+    if is_quoted_or_word_literal_search(trimmed, lower) {
+        return false;
+    }
+    [
+        "how do you improve yourself",
+        "how can you improve yourself",
+        "how do you self learn",
+        "how do you self-learn",
+        "how does self learning work",
+        "how does self-learning work",
+        "how do you learn",
+        "self learning status",
+        "self-learning status",
+        "self improvement status",
+        "self-improvement status",
+        "self learning",
+        "self-learning",
+        "self improvement loop",
+        "self-improvement loop",
+        "apne aap ko kaise sudharte",
+        "khud ko kaise improve",
+        "khud kaise seekhte",
+        "self learning batao",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || [
+            "सेल्फ़ लर्निंग",
+            "सेल्फ लर्निंग",
+            "खुद को कैसे सुधारते",
+            "स्वयं को कैसे सुधार",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p))
+}
+
+fn is_workflow_learn_request(
+    trimmed: &str,
+    lower: &str,
+    validated_paths: &[String],
+) -> bool {
+    if is_create_request_with_paths(trimmed, lower, validated_paths)
+        || (is_single_edit_request(lower) && !is_question_or_howto_prompt(trimmed, lower))
+        || is_search_request(lower)
+    {
+        return false;
+    }
+    let trimmed_clean = lower.trim_end_matches(|c: char| matches!(c, '?' | '!' | '.')).trim();
+    if validated_paths.is_empty()
+        && matches!(
+            trimmed_clean,
+            "what is this" | "what's this" | "whats this" | "yeh kya hai" | "ye kya hai"
+        )
+        || matches!(
+            trimmed.trim_end_matches(|c: char| matches!(c, '।' | '?' | '!' | '.')).trim(),
+            "यह क्या है"
+        )
+    {
+        return true;
+    }
+    let explicit_phrase = [
+        "learn this project workflow",
+        "learn project workflow",
+        "learn the project workflow",
+        "learn this workflow",
+        "learn the workflow",
+        "learn workflow",
+        "understand workflow",
+        "understand this workflow",
+        "understand the workflow",
+        "understand project workflow",
+        "understand this project workflow",
+        "understand this project",
+        "understand the project",
+        "understand project",
+        "project structure",
+        "workspace structure",
+        "folder structure",
+        "repo structure",
+        "how is this project built",
+        "how this project is built",
+        "how is the project built",
+        "how does this project build",
+        "how is this workspace built",
+        "what does this project do",
+        "what does the project do",
+        "what does this codebase do",
+        "what does this repo do",
+        "what does this workspace do",
+        "what does this app do",
+        "what is this project",
+        "what is this folder",
+        "what is this workspace",
+        "what is this repo",
+        "what is this codebase",
+        "what is this app",
+        "what kind of project is this",
+        "what type of project is this",
+        "do you know anything about this project",
+        "do you know anything about the project",
+        "do you know about this project",
+        "what do you know about this project",
+        "what do you know about the project",
+        "tell me about this project",
+        "tell me about this folder",
+        "purpose of this project",
+        "project purpose",
+        "project domain",
+        "about this project",
+        "explain this project",
+        "explain the project",
+        "explain project",
+        "project workflow",
+        "workflow overview",
+        "workflow samjho",
+        "project ka workflow",
+        "folder ka workflow",
+        "project samjho",
+        "folder samjho",
+        "video editor samjho",
+        "is project mein kya karte",
+        "is project me kya karte",
+        "iss project mein kya karte",
+        "iss project me kya karte",
+        "project mein kya karte",
+        "project me kya karte",
+        "is project ke baare mein kya pata",
+        "iss project ke baare mein kya pata",
+        "is project ke baare me kya pata",
+        "is project ke baare mein",
+        "iss project ke baare mein",
+        "is project ka kaam",
+        "project ka kaam",
+        "kya karte hain",
+        "kya karta hai",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || [
+            "वर्कफ़्लो समझो",
+            "वर्कफ्लो समझो",
+            "प्रोजेक्ट का वर्कफ़्लो",
+            "प्रोजेक्ट का वर्कफ्लो",
+            "प्रोजेक्ट स्ट्रक्चर",
+            "इस प्रोजेक्ट में क्या करते हैं",
+            "इस प्रोजेक्ट के बारे में क्या पता है",
+            "इस प्रोजेक्ट के बारे में",
+            "यह प्रोजेक्ट क्या करता है",
+            "प्रोजेक्ट समझो",
+            "प्रोजेक्ट का काम क्या है",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p));
+
+    if explicit_phrase {
+        return true;
+    }
+
+    if validated_paths.is_empty()
+        && contains_word_phrase(lower, "samjho")
+        && [
+            "project",
+            "folder",
+            "workspace",
+            "repo",
+            "codebase",
+            "editor",
+            "video",
+            "engine",
+            "app",
+        ]
+        .iter()
+        .any(|n| contains_word_phrase(lower, n))
+    {
+        return true;
+    }
+
+    contains_word_phrase(lower, "workflow")
+        && ["learn", "understand", "explain", "show", "describe", "how"]
+            .iter()
+            .any(|v| contains_word_phrase(lower, v))
+}
+
+fn is_quoted_or_word_literal_search(trimmed: &str, lower: &str) -> bool {
+    if ["/search ", "/find ", "/grep "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+
+    for verb in [
+        "search for ",
+        "search ",
+        "find all references to ",
+        "find references to ",
+        "find ",
+        "grep ",
+        "locate ",
+    ] {
+        if let Some(pos) = lower.find(verb) {
+            let tail = trimmed[pos + verb.len()..].trim_start();
+            let tail_lower = lower[pos + verb.len()..].trim_start();
+            if tail.starts_with('"')
+                || tail.starts_with('\'')
+                || tail.starts_with('`')
+                || tail_lower.starts_with("word ")
+                || tail_lower.starts_with("literal ")
+                || tail_lower.starts_with("text ")
+                || tail_lower.starts_with("string ")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_deep_explain_request(trimmed: &str, lower: &str) -> bool {
+    if is_create_request(lower) || is_quoted_or_word_literal_search(trimmed, lower) {
+        return false;
+    }
+    [
+        "deep explain",
+        "deep dive",
+        "architecture",
+        "repo graph",
+        "knowledge graph",
+        "symbol index",
+        "codebase breakdown",
+        "dependency graph",
+        "project breakdown",
+        "detailed architecture",
+        "detail mein samjhao",
+        "project ko detail mein",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || [
+            "विस्तार से समझाओ",
+            "आर्किटेक्चर",
+            "प्रोजेक्ट को विस्तार से",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p))
+}
+
+fn is_idea_brainstorm_request(trimmed: &str, lower: &str) -> bool {
+    if is_create_request(lower) || is_quoted_or_word_literal_search(trimmed, lower) {
+        return false;
+    }
+    [
+        "what can i add",
+        "what else can i add",
+        "what should i add",
+        "what could i add",
+        "what can we add",
+        "what to add",
+        "what features can",
+        "what feature can",
+        "next features",
+        "new features",
+        "feature ideas",
+        "new ideas",
+        "suggest features",
+        "suggest ideas",
+        "brainstorm",
+        "brainstorm ideas",
+        "project ideas",
+        "ideas do",
+        "idea do",
+        "kya add kar",
+        "kya naya add",
+        "kya jodein",
+        "kya jodo",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || ["नए फीचर", "आइडिया दो", "क्या जोड़ें", "क्या ऐड कर"]
+            .iter()
+            .any(|p| trimmed.contains(p))
+        || ((contains_word_phrase(lower, "idea") || contains_word_phrase(lower, "ideas"))
+            && ["add", "next", "feature", "features", "project", "give", "suggest", "new", "do"]
+                .iter()
+                .any(|w| contains_word_phrase(lower, w)))
+}
+
+fn is_improve_project_request(trimmed: &str, lower: &str) -> bool {
+    if is_create_request(lower) || is_quoted_or_word_literal_search(trimmed, lower) {
+        return false;
+    }
+    [
+        "how can i improve",
+        "how do i improve",
+        "how to improve",
+        "how can we improve",
+        "improve this project",
+        "improve the project",
+        "improve project",
+        "improve this codebase",
+        "improve codebase",
+        "improve this repo",
+        "improve this workspace",
+        "suggest improvements",
+        "what can be improved",
+        "what should i improve",
+        "what needs improvement",
+        "recommendations for this project",
+        "improvement ideas",
+        "kya sudhar",
+        "kaise sudharein",
+        "kaise behtar",
+        "project sudharo",
+        "sudhar karein",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || ["प्रोजेक्ट सुधार", "कैसे सुधार", "क्या सुधार"]
+            .iter()
+            .any(|p| trimmed.contains(p))
+        || ((contains_word_phrase(lower, "improve") || contains_word_phrase(lower, "improvements"))
+            && ["project", "codebase", "repo", "workspace", "folder", "app", "architecture"]
+                .iter()
+                .any(|n| contains_word_phrase(lower, n)))
+}
+
+fn is_compile_diagnostics_request(
+    trimmed: &str,
+    lower: &str,
+    validated_paths: &[String],
+) -> bool {
+    if is_create_request(lower)
+        || (is_single_edit_request(lower) && !validated_paths.is_empty())
+        || is_quoted_or_word_literal_search(trimmed, lower)
+    {
+        return false;
+    }
+    let explicit_phrase = [
+        "compile project",
+        "compile this project",
+        "compile the project",
+        "compile workspace",
+        "compile check",
+        "does it compile",
+        "does this compile",
+        "build errors",
+        "compile errors",
+        "compiler errors",
+        "syntax errors",
+        "check for errors",
+        "scan for errors",
+        "find error",
+        "find errors",
+        "find bug",
+        "find bugs",
+        "find issue",
+        "find issues",
+        "find broken",
+        "show errors",
+        "list errors",
+        "unresolved",
+        "unresolved references",
+        "unresolved symbols",
+        "unresolved imports",
+        "broken imports",
+        "missing imports",
+        "errors batao",
+        "error batao",
+        "bugs batao",
+        "errors dhoondo",
+        "error dhoondo",
+        "bugs nikalo",
+        "bug nikalo",
+        "bugs dhoondo",
+        "issues nikalo",
+        "issues dhoondo",
+        "errors check karo",
+        "compile karo",
+        "diagnostics",
+        "problems",
+    ]
+    .iter()
+    .any(|p| contains_word_phrase(lower, p))
+        || [
+            "कंपाइल करो",
+            "एरर बताओ",
+            "एरर्स बताओ",
+            "त्रुटियाँ ढूंढो",
+            "एरर ढूंढो",
+            "बग निकालो",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p));
+
+    if explicit_phrase {
+        return true;
+    }
+
+    if is_search_request(lower) {
+        return false;
+    }
+
+    contains_word_phrase(lower, "compile")
+        || ((contains_word_phrase(lower, "errors")
+            || contains_word_phrase(lower, "bugs")
+            || contains_word_phrase(lower, "issues"))
+            && (validated_paths.is_empty()
+                || ["check", "scan", "audit", "show", "batao", "find", "nikalo", "dhoondo"]
+                    .iter()
+                    .any(|v| contains_word_phrase(lower, v))))
+}
+
+fn is_check_summary_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> bool {
     let explicit_phrase = [
         "verify build",
         "check build",
@@ -282,10 +765,6 @@ fn is_verify_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> 
         "typecheck",
         "type-check",
         "cargo check",
-        "compile",
-        "does it compile",
-        "does this compile",
-        "check for errors",
         "build status",
         "check project",
         "check this project",
@@ -294,59 +773,136 @@ fn is_verify_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> 
         "check folder",
         "check this folder",
         "check the folder",
+        "check my folder",
         "check workspace",
+        "check this workspace",
+        "check the workspace",
+        "check repo",
+        "check this repo",
+        "check codebase",
+        "check code",
+        "check files",
+        "check the files",
         "chack project",
         "chack this project",
+        "chack the project",
+        "chack my project",
+        "chack folder",
+        "chack this folder",
+        "chack workspace",
         "cek project",
         "cek this project",
+        "cek the project",
+        "cek my project",
+        "cek folder",
+        "cek this folder",
+        "cek workspace",
         "audit project",
         "audit this project",
+        "audit the project",
+        "audit my project",
         "audit folder",
+        "audit this folder",
         "audit workspace",
+        "audit repo",
+        "audit codebase",
+        "audit code",
         "inspect project",
         "inspect this project",
         "inspect the project",
+        "inspect my project",
         "inspect folder",
         "inspect this folder",
+        "inspect the folder",
         "inspect workspace",
+        "inspect this workspace",
+        "inspect the workspace",
+        "inspect repo",
+        "inspect repository",
+        "inspect codebase",
+        "inspect files",
         "scan project",
         "scan this project",
+        "scan the project",
+        "scan my project",
         "scan folder",
         "scan this folder",
         "scan workspace",
+        "scan this workspace",
+        "scan repo",
+        "scan codebase",
+        "scan code",
+        "scan files",
+        "verify project",
+        "verify this project",
+        "verify the project",
+        "verify folder",
+        "verify this folder",
+        "verify workspace",
+        "review project",
+        "review this project",
+        "review folder",
+        "review this folder",
         "project check",
         "folder check",
+        "workspace check",
         "project audit",
+        "code audit",
+        "codebase audit",
         "project inspect",
         "project scan",
+        "project review",
         "project dekho",
         "folder dekho",
         "workspace dekho",
+        "project ko dekho",
+        "folder ko dekho",
         "project chack",
         "project cek",
+        "project check karo",
+        "project chack karo",
+        "project cek karo",
+        "folder check karo",
+        "project audit karo",
+        "project scan karo",
         "check karo",
         "chack karo",
         "cek karo",
+        "audit karo",
+        "scan karo",
+        "inspect karo",
+        "verify karo",
     ]
     .iter()
     .any(|p| contains_word_phrase(lower, p))
-        || ["प्रोजेक्ट देखो", "फ़ोल्डर देखो", "चेक करो", "जाँचो", "प्रोजेक्ट जाँच"]
-            .iter()
-            .any(|p| trimmed.contains(p));
+        || [
+            "प्रोजेक्ट देखो",
+            "फ़ोल्डर देखो",
+            "चेक करो",
+            "जाँचो",
+            "प्रोजेक्ट जाँच",
+            "प्रोजेक्ट चेक",
+            "प्रोजेक्ट ऑडिट",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p));
 
     if explicit_phrase {
         return true;
     }
 
     if !validated_paths.is_empty() {
-        return ["verify", "audit", "chack", "cek"]
+        return ["check", "chack", "cek", "audit", "scan", "verify"]
             .iter()
             .any(|v| contains_word_phrase(lower, v))
             && !is_create_request(lower)
             && !is_single_edit_request(lower)
-            && !lower.starts_with("search ")
-            && !lower.starts_with("find ")
-            && !lower.starts_with("grep ");
+            && !is_read_request(lower)
+            && !is_search_request(lower);
+    }
+
+    if lower == "inspect" {
+        return true;
     }
 
     let has_audit_verb = ["check", "chack", "cek", "audit", "scan", "verify"]
@@ -356,20 +912,20 @@ fn is_verify_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> 
         return false;
     }
 
-    !is_create_request(lower)
-        && !lower.starts_with("search ")
-        && !lower.starts_with("find ")
-        && !lower.starts_with("grep ")
+    !is_create_request(lower) && !is_search_request(lower)
 }
 
-fn is_create_request(lower: &str) -> bool {
+fn is_strict_create_request(trimmed: &str, lower: &str, validated_paths: &[String]) -> bool {
+    if is_question_or_howto_prompt(trimmed, lower) {
+        return false;
+    }
     if [
         "create file",
         "create a file",
-        "create new",
-        "create a ",
-        "create an ",
-        "create ",
+        "create new file",
+        "create a new file",
+        "create txt file",
+        "create text file",
         "new file",
         "new txt",
         "new text file",
@@ -379,12 +935,17 @@ fn is_create_request(lower: &str) -> bool {
         "add a new file",
         "make file",
         "make a file",
-        "make a new",
+        "make new file",
+        "make a new file",
         "make a txt",
         "make txt",
-        "make new ",
-        "scaffold ",
+        "scaffold file",
         "generate file",
+        "touch file",
+        "file banao",
+        "naya file",
+        "nayi file",
+        "nai file",
     ]
     .iter()
     .any(|p| lower.starts_with(p) || lower.contains(p))
@@ -395,14 +956,28 @@ fn is_create_request(lower: &str) -> bool {
     let has_create_verb = ["create", "make", "generate", "scaffold", "touch"]
         .iter()
         .any(|v| contains_word_phrase(lower, v));
-    let has_file_noun = [
-        "file", "txt", "text", "markdown", "md", "rust", "json", "toml", "yaml", "yml", "xml",
-        "css", "notes", "note",
-    ]
-    .iter()
-    .any(|n| contains_word_phrase(lower, n));
+    if !has_create_verb {
+        return false;
+    }
 
-    has_create_verb && has_file_noun
+    if !validated_paths.is_empty() {
+        return true;
+    }
+
+    let has_explicit_file_noun = ["file", "files", "txt", "notes.txt"]
+        .iter()
+        .any(|n| contains_word_phrase(lower, n))
+        || KNOWN_EXTENSIONS.iter().any(|ext| lower.contains(ext));
+
+    has_explicit_file_noun
+}
+
+fn is_create_request_with_paths(trimmed: &str, lower: &str, validated_paths: &[String]) -> bool {
+    is_strict_create_request(trimmed, lower, validated_paths)
+}
+
+fn is_create_request(lower: &str) -> bool {
+    is_strict_create_request(lower, lower, &[])
 }
 
 fn infer_default_filename(lower: &str) -> &'static str {
@@ -644,7 +1219,14 @@ fn extract_search_query(trimmed: &str) -> String {
         "occurrences of ",
     ] {
         if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
-            let rest = trimmed[prefix.len()..].trim();
+            let mut rest = trimmed[prefix.len()..].trim();
+            let rest_lower = rest.to_ascii_lowercase();
+            for qual in ["word ", "literal ", "text ", "string "] {
+                if rest_lower.starts_with(qual) && rest.len() > qual.len() {
+                    rest = rest[qual.len()..].trim();
+                    break;
+                }
+            }
             return rest
                 .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '?'))
                 .to_owned();
@@ -661,8 +1243,81 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
     }
 
     // 1. Explicit slash commands
-    if matches!(trimmed, "/check" | "/verify" | "/build" | "/audit" | "/scan") {
-        return Ok(UserIntent::VerifyBuild);
+    let lower_cmd = trimmed.to_ascii_lowercase();
+    if lower_cmd == "/help" || lower_cmd.starts_with("/help ") {
+        return Ok(UserIntent::AnswerOnly);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/self-audit" | "/self_learning" | "/self-learning" | "/learning"
+    ) || ["/self-audit ", "/self_learning ", "/self-learning ", "/learning "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::SelfAudit);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/improve" | "/advise"
+    ) || ["/improve ", "/advise "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::ImproveProject);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/ideas" | "/brainstorm"
+    ) || ["/ideas ", "/brainstorm "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::IdeaBrainstorm);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/deep" | "/architecture" | "/graph" | "/symbols"
+    ) || ["/deep ", "/architecture ", "/graph ", "/symbols "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::DeepExplain);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/workflow" | "/learn" | "/structure"
+    ) || ["/workflow ", "/learn ", "/structure "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::LearnWorkflow);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/compile" | "/diagnostics" | "/errors" | "/problems"
+    ) || ["/compile ", "/diagnostics ", "/errors ", "/problems "]
+        .iter()
+        .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::CompileDiagnostics);
+    }
+
+    if matches!(
+        lower_cmd.as_str(),
+        "/check" | "/chack" | "/cek" | "/verify" | "/build" | "/audit" | "/scan" | "/inspect"
+    ) || [
+        "/check ", "/chack ", "/cek ", "/verify ", "/build ", "/audit ", "/scan ",
+    ]
+    .iter()
+    .any(|p| lower_cmd.starts_with(p))
+    {
+        return Ok(UserIntent::CheckSummary);
     }
 
     if let Some(rest) = trimmed.strip_prefix("/batch") {
@@ -773,12 +1428,133 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    let cleaned_basic = lower
+        .trim_end_matches(|c: char| matches!(c, '?' | '!' | '.'))
+        .trim();
 
-    if is_verify_request(trimmed, &lower, &validated_paths) {
-        return Ok(UserIntent::VerifyBuild);
+    if validated_paths.is_empty()
+        && ([
+            "hi",
+            "hello",
+            "hey",
+            "namaste",
+            "namaskar",
+            "kya haal",
+            "kya haal hai",
+            "kaise ho",
+            "kaise hain",
+            "how are you",
+            "how's it going",
+            "who are you",
+            "what are you",
+            "what can you do",
+            "tum kaun ho",
+            "aap kaun ho",
+            "tum kya kar sakte ho",
+            "aap kya kar sakte ho",
+            "kya kar sakte ho",
+            "ok",
+            "okay",
+            "okey",
+            "k",
+            "got it",
+            "understood",
+            "makes sense",
+            "sure",
+            "alright",
+            "cool",
+            "nice",
+            "great",
+            "sounds good",
+            "thanks",
+            "thank you",
+            "thx",
+            "ty",
+            "shukriya",
+            "dhanyavaad",
+            "dhanyawad",
+            "haan",
+            "han",
+            "ji",
+            "theek hai",
+            "thik hai",
+            "theek",
+            "thik",
+            "samajh gaya",
+            "samjha",
+            "accha",
+            "achha",
+            "acha",
+        ]
+        .contains(&cleaned_basic)
+            || [
+                "नमस्ते",
+                "नमस्कार",
+                "क्या हाल",
+                "क्या हाल है",
+                "कैसे हो",
+                "कैसे हैं",
+                "आप कौन हैं",
+                "तुम कौन हो",
+                "आप क्या कर सकते हैं",
+                "तुम क्या कर सकते हो",
+                "ठीक है",
+                "हाँ",
+                "जी",
+                "समझ गया",
+                "शुक्रिया",
+                "धन्यवाद",
+            ]
+            .contains(
+                &trimmed
+                    .trim_end_matches(|c: char| matches!(c, '।' | '?' | '!' | '.'))
+                    .trim(),
+            ))
+    {
+        return Ok(UserIntent::AnswerOnly);
     }
 
-    if is_create_request(&lower) {
+    if is_self_audit_request(trimmed, &lower) {
+        return Ok(UserIntent::SelfAudit);
+    }
+
+    if is_deep_explain_request(trimmed, &lower) {
+        return Ok(UserIntent::DeepExplain);
+    }
+
+    if is_idea_brainstorm_request(trimmed, &lower) {
+        return Ok(UserIntent::IdeaBrainstorm);
+    }
+
+    if is_improve_project_request(trimmed, &lower) {
+        return Ok(UserIntent::ImproveProject);
+    }
+
+    if is_workflow_learn_request(trimmed, &lower, &validated_paths) {
+        return Ok(UserIntent::LearnWorkflow);
+    }
+
+    if is_compile_diagnostics_request(trimmed, &lower, &validated_paths) {
+        return Ok(UserIntent::CompileDiagnostics);
+    }
+
+    if is_check_summary_request(trimmed, &lower, &validated_paths) {
+        return Ok(UserIntent::CheckSummary);
+    }
+
+    // Question-First Guard: conceptual / how-to / advice questions MUST answer cleanly
+    // without triggering CreateFile or file mutations, even if they contain create/make/new/banao.
+    if is_question_or_howto_prompt(trimmed, &lower) {
+        if is_search_request(&lower) && validated_paths.is_empty() && lower.starts_with("where is ") {
+            let query = extract_search_query(trimmed);
+            if !query.is_empty() {
+                return Ok(UserIntent::SearchCode(query));
+            }
+        }
+        return Ok(UserIntent::AnswerOnly);
+    }
+
+    if is_create_request_with_paths(trimmed, &lower, &validated_paths) {
         if let Some(rel) = validated_paths.first() {
             return Ok(UserIntent::CreateFile {
                 path: rel.clone(),
@@ -878,7 +1654,7 @@ mod tests {
         );
         assert_eq!(
             parse_user_intent("verify build please", &ctx).unwrap(),
-            UserIntent::VerifyBuild
+            UserIntent::CheckSummary
         );
     }
 
@@ -973,8 +1749,41 @@ mod tests {
         ] {
             assert_eq!(
                 parse_user_intent(phrase, &ctx).unwrap(),
-                UserIntent::VerifyBuild,
-                "failed to route '{phrase}' to VerifyBuild"
+                UserIntent::CheckSummary,
+                "failed to route '{phrase}' to CheckSummary"
+            );
+        }
+
+        for phrase in [
+            "learn this project workflow",
+            "understand workflow",
+            "project structure",
+            "how is this project built",
+            "workflow samjho",
+            "project ka workflow",
+            "is project mein kya karte hain",
+            "what does this project do",
+            "video editor samjho",
+            "explain this project",
+        ] {
+            assert_eq!(
+                parse_user_intent(phrase, &ctx).unwrap(),
+                UserIntent::LearnWorkflow,
+                "failed to route '{phrase}' to LearnWorkflow"
+            );
+        }
+
+        for phrase in [
+            "compile",
+            "build errors",
+            "unresolved",
+            "errors batao",
+            "does it compile",
+        ] {
+            assert_eq!(
+                parse_user_intent(phrase, &ctx).unwrap(),
+                UserIntent::CompileDiagnostics,
+                "failed to route '{phrase}' to CompileDiagnostics"
             );
         }
 
@@ -994,5 +1803,133 @@ mod tests {
             parse_user_intent("inspect main.rs", &ctx).unwrap(),
             UserIntent::ReadFile("src/main.rs".to_owned())
         );
+        assert_eq!(
+            parse_user_intent("check main.rs", &ctx).unwrap(),
+            UserIntent::CheckSummary
+        );
+        assert_eq!(
+            parse_user_intent("read check.txt", &ctx).unwrap(),
+            UserIntent::ReadFile("check.txt".to_owned())
+        );
+
+        for chat_prompt in [
+            "/help",
+            "hi",
+            "kya haal",
+            "who are you",
+            "tum kya kar sakte ho",
+            "ok",
+            "theek hai",
+            "samajh gaya",
+            "How do I fix a borrow checker error in Rust?",
+        ] {
+            assert_eq!(
+                parse_user_intent(chat_prompt, &ctx).unwrap(),
+                UserIntent::AnswerOnly,
+                "failed to keep '{chat_prompt}' in AnswerOnly"
+            );
+        }
+
+        for know_prompt in [
+            "do you know anything about this project",
+            "what is this",
+            "what is this folder",
+        ] {
+            assert_eq!(
+                parse_user_intent(know_prompt, &ctx).unwrap(),
+                UserIntent::LearnWorkflow,
+                "failed to route '{know_prompt}' to LearnWorkflow"
+            );
+        }
+
+        // Phase 30: Disambiguate unquoted "find errors" / "bugs nikalo" vs quoted literal search
+        for diag_prompt in [
+            "find errors",
+            "find bug",
+            "find bugs",
+            "find issues",
+            "errors dhoondo",
+            "bugs nikalo",
+        ] {
+            assert_eq!(
+                parse_user_intent(diag_prompt, &ctx).unwrap(),
+                UserIntent::CompileDiagnostics,
+                "failed to route '{diag_prompt}' to CompileDiagnostics"
+            );
+        }
+        assert_eq!(
+            parse_user_intent("find \"error\"", &ctx).unwrap(),
+            UserIntent::SearchCode("error".to_owned())
+        );
+        assert_eq!(
+            parse_user_intent("search word error", &ctx).unwrap(),
+            UserIntent::SearchCode("error".to_owned())
+        );
+
+        // Phase 30: Improvement Advisor, Idea Brainstorm & DeepExplain
+        for improve_prompt in [
+            "How can I improve this project?",
+            "Is project mein kya sudhar karein?",
+            "suggest improvements for this codebase",
+        ] {
+            assert_eq!(
+                parse_user_intent(improve_prompt, &ctx).unwrap(),
+                UserIntent::ImproveProject,
+                "failed to route '{improve_prompt}' to ImproveProject"
+            );
+        }
+        for idea_prompt in [
+            "What can I add?",
+            "Next features?",
+            "Kya add kar sakta hoon?",
+            "Ideas do",
+        ] {
+            assert_eq!(
+                parse_user_intent(idea_prompt, &ctx).unwrap(),
+                UserIntent::IdeaBrainstorm,
+                "failed to route '{idea_prompt}' to IdeaBrainstorm"
+            );
+        }
+        for deep_prompt in ["deep explain", "architecture", "repo graph", "symbol index"] {
+            assert_eq!(
+                parse_user_intent(deep_prompt, &ctx).unwrap(),
+                UserIntent::DeepExplain,
+                "failed to route '{deep_prompt}' to DeepExplain"
+            );
+        }
+
+        // Question-First Guard & Strict CreateFile trigger
+        for question_with_create_words in [
+            "how can i create a video editor?",
+            "how i can create a new timeline",
+            "how i cane make a plugin",
+            "what can i create here",
+            "steps to create a new file",
+            "guide me to make a new module",
+            "create a video editor",
+            "make a new timeline",
+            "naya video editor kaise banaye",
+            "kya create kar sakta hoon",
+        ] {
+            assert!(
+                !matches!(
+                    parse_user_intent(question_with_create_words, &ctx).unwrap(),
+                    UserIntent::CreateFile { .. }
+                ),
+                "false-positive CreateFile on '{question_with_create_words}'"
+            );
+        }
+
+        for self_audit_prompt in [
+            "how do you improve yourself",
+            "self learning status",
+            "self-learning status",
+        ] {
+            assert_eq!(
+                parse_user_intent(self_audit_prompt, &ctx).unwrap(),
+                UserIntent::SelfAudit,
+                "failed to route '{self_audit_prompt}' to SelfAudit"
+            );
+        }
     }
 }

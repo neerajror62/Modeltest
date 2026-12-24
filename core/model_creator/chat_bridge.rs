@@ -6,11 +6,14 @@ use crate::action_executor::{execute_intent, ActionExecutionContext};
 use crate::batch_planner_hook::PlanBudget;
 use crate::edit_plan::DEFAULT_MAX_FILES;
 use crate::engine_runner::{collect_workspace_file_summary, prepare_turn_context_with_file};
-use crate::folder_workflow_scanner::{scan_workspace_workflow, FolderWorkflowSummary};
+use crate::folder_workflow_scanner::{
+    infer_project_purpose, scan_workspace_workflow, FolderWorkflowSummary, ProjectPurposeSummary,
+};
 use crate::hindi_locale::{
-    detect_locale, format_conversational_reply, localize_action_reply,
+    detect_locale, format_conversational_reply_with_workspace, localize_action_reply,
     normalize_for_intent_routing, ConversationalKind, ReplyLocale,
 };
+use crate::improvement_advisor::{build_advisor_report, format_advisor_reply, AdvisorMode};
 use crate::intent_router::{parse_user_intent, IntentContext, UserIntent};
 use crate::lang_rulebook::{describe_file_role, language_for_file};
 use crate::language_detector::{compact_rules_summary, detect_language_spec, FileRole};
@@ -18,6 +21,8 @@ use crate::path_guard::PathGuard;
 use crate::plan_first_planner::{
     build_execution_plan, format_plan_preview, is_plan_only_request, strip_plan_prefix,
 };
+use crate::repo_graph::{build_repo_graph_from_memory, format_repo_graph_summary};
+use crate::symbol_index::build_symbol_index_from_memory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -139,6 +144,8 @@ fn is_folder_overview_query(prompt: &str) -> bool {
         "what is in this folder",
         "what is in the folder",
         "what's in this folder",
+        "what is in this project",
+        "what's in this project",
         "what files are",
         "list files",
         "iss folder",
@@ -146,6 +153,7 @@ fn is_folder_overview_query(prompt: &str) -> bool {
         "folder mein",
         "folder me",
         "project mein",
+        "project me",
         "फ़ोल्डर",
         "प्रोजेक्ट में",
     ]
@@ -153,42 +161,568 @@ fn is_folder_overview_query(prompt: &str) -> bool {
     .any(|p| lower.contains(p) || prompt.contains(p))
 }
 
-fn summarize_workspace_files_brief(workspace_files: &[String]) -> String {
-    if workspace_files.is_empty() {
-        return "No project files found yet.".to_owned();
+fn contains_ascii_word(lower: &str, target: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|w| w == target)
+}
+
+fn is_project_check_or_overview_query(prompt: &str) -> bool {
+    if is_folder_overview_query(prompt) {
+        return true;
     }
-    let mut lang_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut manifests = Vec::new();
-    let mut entrypoints = Vec::new();
+    let lower = prompt.to_ascii_lowercase();
+    let has_phrase = [
+        "build check",
+        "check build",
+        "verify build",
+        "run check",
+        "check project",
+        "check this project",
+        "check the project",
+        "check my project",
+        "check folder",
+        "check this folder",
+        "check workspace",
+        "chack project",
+        "chack this project",
+        "cek project",
+        "cek this project",
+        "audit project",
+        "audit this project",
+        "inspect project",
+        "inspect this project",
+        "inspect the project",
+        "inspect folder",
+        "inspect this folder",
+        "inspect workspace",
+        "scan project",
+        "scan this project",
+        "scan folder",
+        "scan workspace",
+        "review project",
+        "review this project",
+        "review folder",
+        "project check",
+        "folder check",
+        "project audit",
+        "project inspect",
+        "project scan",
+        "project review",
+        "project dekho",
+        "folder dekho",
+        "workspace dekho",
+        "project ko dekho",
+        "folder ko dekho",
+        "check karo",
+        "chack karo",
+        "cek karo",
+        "audit karo",
+        "scan karo",
+        "inspect karo",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || [
+            "प्रोजेक्ट देखो",
+            "फ़ोल्डर देखो",
+            "चेक करो",
+            "जाँचो",
+            "प्रोजेक्ट जाँच",
+            "प्रोजेक्ट चेक",
+            "प्रोजेक्ट ऑडिट",
+        ]
+        .iter()
+        .any(|p| prompt.contains(p));
+
+    if has_phrase {
+        return true;
+    }
+
+    let trimmed = prompt.trim();
+    let lower_cmd = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower_cmd.as_str(),
+        "/check" | "/chack" | "/cek" | "/verify" | "/build" | "/audit" | "/scan" | "/inspect"
+    ) {
+        return true;
+    }
+
+    ["check", "chack", "cek", "audit", "scan", "verify"]
+        .iter()
+        .any(|w| contains_ascii_word(&lower, w))
+        || lower == "inspect"
+}
+
+fn is_project_knowledge_query(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let cleaned_lower = lower
+        .trim_end_matches(|c: char| matches!(c, '?' | '!' | '.'))
+        .trim();
+    let cleaned_raw = trimmed
+        .trim_end_matches(|c: char| matches!(c, '।' | '?' | '!' | '.'))
+        .trim();
+
+    if matches!(
+        cleaned_lower,
+        "what is this" | "what's this" | "whats this" | "yeh kya hai" | "ye kya hai"
+    ) || matches!(cleaned_raw, "यह क्या है")
+    {
+        return true;
+    }
+
+    [
+        "do you know anything about this project",
+        "do you know anything about the project",
+        "do you know about this project",
+        "what do you know about this project",
+        "what do you know about the project",
+        "tell me about this project",
+        "tell me about this folder",
+        "what is this project",
+        "what is this folder",
+        "what is this workspace",
+        "what is this codebase",
+        "what is this repo",
+        "what is this app",
+        "is project ke baare mein kya pata",
+        "iss project ke baare mein kya pata",
+        "is project ke baare me kya pata",
+        "is project ke baare mein",
+        "iss project ke baare mein",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || [
+            "इस प्रोजेक्ट के बारे में क्या पता है",
+            "इस प्रोजेक्ट के बारे में",
+            "यह क्या है",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p))
+}
+
+fn is_workflow_learn_query(prompt: &str) -> bool {
+    if is_project_knowledge_query(prompt) {
+        return true;
+    }
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "/workflow",
+        "/learn",
+        "/structure",
+        "learn this project workflow",
+        "learn project workflow",
+        "learn workflow",
+        "understand workflow",
+        "understand this workflow",
+        "understand this project",
+        "understand project",
+        "project structure",
+        "workspace structure",
+        "folder structure",
+        "how is this project built",
+        "how this project is built",
+        "what does this project do",
+        "what does the project do",
+        "what does this codebase do",
+        "what does this app do",
+        "what is this project",
+        "what kind of project is this",
+        "purpose of this project",
+        "project purpose",
+        "explain this project",
+        "explain the project",
+        "explain project",
+        "workflow samjho",
+        "project ka workflow",
+        "project workflow",
+        "project samjho",
+        "video editor samjho",
+        "is project mein kya karte",
+        "is project me kya karte",
+        "iss project mein kya karte",
+        "iss project me kya karte",
+        "project mein kya karte",
+        "project me kya karte",
+        "kya karte hain",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || [
+            "वर्कफ़्लो समझो",
+            "वर्कफ्लो समझो",
+            "प्रोजेक्ट का वर्कफ़्लो",
+            "प्रोजेक्ट स्ट्रक्चर",
+            "इस प्रोजेक्ट में क्या करते हैं",
+            "यह प्रोजेक्ट क्या करता है",
+            "प्रोजेक्ट समझो",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p))
+    {
+        return true;
+    }
+
+    contains_ascii_word(&lower, "workflow")
+        && ["learn", "understand", "explain", "show", "describe", "how"]
+            .iter()
+            .any(|v| contains_ascii_word(&lower, v))
+}
+
+fn format_purpose_lead_line(locale: ReplyLocale, purpose: &ProjectPurposeSummary) -> String {
+    let name_label = if purpose.manifest_names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({})",
+            purpose
+                .manifest_names
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let notes_suffix = purpose
+        .readme_excerpt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| match locale {
+            ReplyLocale::HindiDevanagari => format!(" विवरण: {s}"),
+            ReplyLocale::Hinglish => format!(" Notes: {s}"),
+            ReplyLocale::English => String::new(),
+        })
+        .unwrap_or_default();
+
+    match locale {
+        ReplyLocale::English => purpose.summary_line.clone(),
+        ReplyLocale::Hinglish => {
+            let base = match purpose.primary_domain.as_str() {
+                "video-editor" => format!(
+                    "Yeh project{name_label} ek video editing aur media processing engine hai (decoding, timeline tracks, GPU/frame rendering, audio/subtitles, aur export ke liye)."
+                ),
+                "ai-workbench" => format!(
+                    "Yeh project{name_label} ek local-first AI coding workbench hai jisme Rust core (inference, security, diagnostics) aur Tauri + React UI hai."
+                ),
+                "compiler-tooling" => format!(
+                    "Yeh project{name_label} ek compiler/static-analysis codebase hai jo syntax aur diagnostics check karta hai."
+                ),
+                "ui-app" => format!(
+                    "Yeh project{name_label} ek interactive desktop/web UI application hai."
+                ),
+                "mobile-android" => format!(
+                    "Yeh project{name_label} ek Android/JVM application hai jisme Gradle build aur platform modules hain."
+                ),
+                "game-engine" => format!(
+                    "Yeh project{name_label} ek 3D/game simulation engine hai."
+                ),
+                "cli-tool" => format!(
+                    "Yeh project{name_label} ek command-line developer tool hai."
+                ),
+                "backend-service" => format!(
+                    "Yeh project{name_label} ek backend service hai."
+                ),
+                "workspace-config" => format!(
+                    "Yeh workspace{name_label} project configuration aur workspace rules store karta hai."
+                ),
+                _ => format!(
+                    "Yeh project{name_label} ek software codebase hai."
+                ),
+            };
+            format!("{base}{notes_suffix}")
+        }
+        ReplyLocale::HindiDevanagari => {
+            let base = match purpose.primary_domain.as_str() {
+                "video-editor" => format!(
+                    "यह प्रोजेक्ट{name_label} एक वीडियो एडिटिंग और मीडिया प्रोसेसिंग इंजन है (डिकोडिंग, टाइमलाइन एडिटिंग, GPU/फ़्रेम रेंडरिंग, ऑडियो/सबटाइटल और एक्सपोर्ट के लिए)।"
+                ),
+                "ai-workbench" => format!(
+                    "यह प्रोजेक्ट{name_label} एक लोकल-फ़र्स्ट AI कोडिंग वर्कबेंच है जिसमें Rust कोर और Tauri + React UI जुड़ा है।"
+                ),
+                "compiler-tooling" => format!(
+                    "यह प्रोजेक्ट{name_label} एक कंपाइलर/स्टैटिक-एनालिसिस कोडबेस है।"
+                ),
+                "ui-app" => format!("यह प्रोजेक्ट{name_label} एक इंटरैक्टिव UI एप्लिकेशन है।"),
+                "mobile-android" => format!("यह प्रोजेक्ट{name_label} एक Android/JVM एप्लिकेशन है।"),
+                "game-engine" => format!("यह प्रोजेक्ट{name_label} एक 3D/गेम इंजन है।"),
+                "cli-tool" => format!("यह प्रोजेक्ट{name_label} एक कमांड-लाइन टूल है।"),
+                "backend-service" => format!("यह प्रोजेक्ट{name_label} एक बैकएंड सर्विस है।"),
+                "workspace-config" => format!("यह कार्यक्षेत्र{name_label} प्रोजेक्ट कॉन्फ़िगरेशन सहेजता है।"),
+                _ => format!("यह प्रोजेक्ट{name_label} एक सॉफ़्टवेयर कोडबेस है।"),
+            };
+            format!("{base}{notes_suffix}")
+        }
+    }
+}
+
+fn format_workflow_learn_reply(
+    locale: ReplyLocale,
+    workspace_files: &[String],
+    workflow: Option<&FolderWorkflowSummary>,
+) -> String {
+    let total_files = workflow
+        .map(|w| w.total_files_scanned)
+        .filter(|&n| n > 0)
+        .unwrap_or(workspace_files.len());
+    if total_files == 0 {
+        return match locale {
+            ReplyLocale::HindiDevanagari => "अभी कोई प्रोजेक्ट फ़ोल्डर या फ़ाइलें लोड नहीं हैं। बाईं ओर से फ़ोल्डर खोलें या नई फ़ाइल बनाएँ।".to_owned(),
+            ReplyLocale::Hinglish => "Abhi koi project folder ya files load nahi hain. Left side se Open Folder karke folder kholein ya nayi file banayein.".to_owned(),
+            ReplyLocale::English => "No project folder or files are loaded yet. Open a folder from the Explorer or create a file so I can inspect the project.".to_owned(),
+        };
+    }
+
+    let mut lang_counts: BTreeMap<String, usize> = workflow
+        .map(|w| w.language_counts.clone())
+        .unwrap_or_default();
+    let mut manifests: Vec<String> = workflow
+        .map(|w| w.manifests.clone())
+        .unwrap_or_default();
+    let mut entrypoints: Vec<String> = workflow
+        .map(|w| w.entrypoints.clone())
+        .unwrap_or_default();
+
+    if lang_counts.is_empty() {
+        for file in workspace_files {
+            let spec = detect_language_spec(file);
+            *lang_counts.entry(spec.language.to_owned()).or_insert(0) += 1;
+            if spec.role == FileRole::Manifest && !manifests.contains(file) && manifests.len() < 6 {
+                manifests.push(file.clone());
+            } else if spec.role == FileRole::Entrypoint
+                && !entrypoints.contains(file)
+                && entrypoints.len() < 6
+            {
+                entrypoints.push(file.clone());
+            }
+        }
+    }
+
+    let mut lang_pairs: Vec<(String, usize)> = lang_counts.into_iter().collect();
+    lang_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let langs_text = if lang_pairs.is_empty() {
+        "plain-text".to_owned()
+    } else {
+        lang_pairs
+            .iter()
+            .take(5)
+            .map(|(l, c)| format!("{l} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut dirs = Vec::new();
     for file in workspace_files {
-        let spec = detect_language_spec(file);
-        *lang_counts.entry(spec.language).or_insert(0) += 1;
-        if spec.role == FileRole::Manifest && manifests.len() < 4 {
-            manifests.push(file.as_str());
-        } else if spec.role == FileRole::Entrypoint && entrypoints.len() < 4 {
-            entrypoints.push(file.as_str());
+        let norm = file.replace('\\', "/");
+        if let Some((top, _)) = norm.split_once('/') {
+            if !top.is_empty() && !dirs.contains(&top.to_owned()) && dirs.len() < 8 {
+                dirs.push(top.to_owned());
+            }
         }
     }
-    let langs = lang_counts
-        .into_iter()
-        .take(5)
-        .map(|(l, c)| format!("{l}:{c}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "Files: {} | Languages: {langs}{}{}",
-        workspace_files.len(),
-        if manifests.is_empty() {
-            String::new()
-        } else {
-            format!(" | Manifests: {}", manifests.join(", "))
-        },
-        if entrypoints.is_empty() {
-            String::new()
-        } else {
-            format!(" | Entrypoints: {}", entrypoints.join(", "))
+    let dirs_text = if dirs.is_empty() {
+        "workspace root".to_owned()
+    } else {
+        dirs.join(", ")
+    };
+    let manifests_text = if manifests.is_empty() {
+        "none detected".to_owned()
+    } else {
+        manifests.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+    };
+    let entry_text = if entrypoints.is_empty() {
+        "none detected".to_owned()
+    } else {
+        entrypoints.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+    };
+
+    let has_cargo = manifests
+        .iter()
+        .chain(workspace_files.iter())
+        .any(|p| p.to_ascii_lowercase().ends_with("cargo.toml"));
+    let has_pkg = manifests
+        .iter()
+        .chain(workspace_files.iter())
+        .any(|p| p.to_ascii_lowercase().ends_with("package.json"));
+    let has_gradle = manifests
+        .iter()
+        .chain(workspace_files.iter())
+        .any(|p| p.to_ascii_lowercase().contains("build.gradle"));
+    let has_cmake = manifests
+        .iter()
+        .chain(workspace_files.iter())
+        .any(|p| p.to_ascii_lowercase().ends_with("cmakelists.txt"));
+
+    let mut flow = Vec::new();
+    if has_cargo {
+        flow.push("Rust Cargo build/tests");
+    }
+    if has_pkg {
+        flow.push("Node/TypeScript scripts (`package.json`)");
+    }
+    if has_gradle {
+        flow.push("Gradle Android/JVM build");
+    }
+    if has_cmake {
+        flow.push("CMake C/C++ build");
+    }
+    if flow.is_empty() {
+        flow.push("File inspection, syntax verification, and staged diff review");
+    }
+    let flow_text = flow.join("; ");
+
+    let purpose = workflow
+        .map(|w| w.purpose.clone())
+        .unwrap_or_else(|| infer_project_purpose(workspace_files, &[], &entrypoints));
+    let purpose_lead = format_purpose_lead_line(locale, &purpose);
+    let subsystems_text = if purpose.subsystems.is_empty() {
+        "modular workspace files".to_owned()
+    } else {
+        purpose.subsystems.join("; ")
+    };
+
+    match locale {
+        ReplyLocale::HindiDevanagari => format!(
+            "{purpose_lead}\n- मुख्य हिस्से: {subsystems_text}\n- डेटा प्रवाह: {}\n- मुख्य फ़ोल्डर: {dirs_text}\n- भाषाएँ ({total_files} फ़ाइलें): {langs_text}\n- मैनिफ़ेस्ट: {manifests_text}\n- एंट्रीपॉइंट: {entry_text}\n- बिल्ड/टेस्ट प्रवाह: {flow_text}\nअगला कदम: किसी मॉड्यूल को पढ़ने, बदलने या कंपाइल स्कैन चलाने को कहें।",
+            purpose.data_flow
+        ),
+        ReplyLocale::Hinglish => format!(
+            "{purpose_lead}\n- Subsystems: {subsystems_text}\n- Data flow: {}\n- Key folders: {dirs_text}\n- Languages ({total_files} files): {langs_text}\n- Manifests: {manifests_text}\n- Entrypoints: {entry_text}\n- Build & test flow: {flow_text}\nNext: kisi subsystem/file ko read karne, edit karne, ya compile scan chalane ko bolein.",
+            purpose.data_flow
+        ),
+        ReplyLocale::English => format!(
+            "{purpose_lead}\n- Subsystems: {subsystems_text}\n- Data flow: {}\n- Key folders ({total_files} file{}): {dirs_text}\n- Languages: {langs_text}\n- Manifests: {manifests_text}\n- Entrypoints: {entry_text}\n- Build & test flow: {flow_text}\nNext: ask to inspect any subsystem, search a symbol, or run a compile scan.",
+            purpose.data_flow,
+            if total_files == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+fn clean_active_file_label(active_file: Option<&str>) -> Option<String> {
+    let raw = active_file.map(str::trim).filter(|s| !s.is_empty())?;
+    let unix = raw.replace('\\', "/");
+    if let Some(rest) = unix.strip_prefix("local_paths/workspaces/") {
+        if let Some((_, rel)) = rest.split_once('/') {
+            if !rel.is_empty() {
+                return Some(rel.to_owned());
+            }
         }
-    )
+    }
+    Some(unix)
+}
+
+fn format_project_summary_reply(
+    locale: ReplyLocale,
+    active_file: Option<&str>,
+    workspace_files: &[String],
+    workflow: Option<&FolderWorkflowSummary>,
+) -> String {
+    let total_files = workflow
+        .map(|w| w.total_files_scanned)
+        .filter(|&n| n > 0)
+        .unwrap_or(workspace_files.len());
+
+    if total_files == 0 {
+        return match locale {
+            ReplyLocale::HindiDevanagari => "इस कार्यक्षेत्र में कोई प्रोजेक्ट फ़ाइल नहीं मिली। शुरू करने के लिए फ़ोल्डर खोलें या नई फ़ाइल बनाएँ।".to_owned(),
+            ReplyLocale::Hinglish => "Is workspace mein abhi koi project file nahi mili. Shuru karne ke liye Open Folder se folder kholein ya nayi file banayein.".to_owned(),
+            ReplyLocale::English => "No project files were found in this workspace yet. Open a project folder or create a new file to get started.".to_owned(),
+        };
+    }
+
+    let mut lang_counts: BTreeMap<String, usize> = workflow
+        .map(|w| w.language_counts.clone())
+        .unwrap_or_default();
+    let mut manifests: Vec<String> = workflow
+        .map(|w| w.manifests.clone())
+        .unwrap_or_default();
+    let mut entrypoints: Vec<String> = workflow
+        .map(|w| w.entrypoints.clone())
+        .unwrap_or_default();
+
+    if lang_counts.is_empty() {
+        for file in workspace_files {
+            let spec = detect_language_spec(file);
+            *lang_counts.entry(spec.language.to_owned()).or_insert(0) += 1;
+            if spec.role == FileRole::Manifest && manifests.len() < 4 {
+                manifests.push(file.clone());
+            } else if spec.role == FileRole::Entrypoint && entrypoints.len() < 4 {
+                entrypoints.push(file.clone());
+            }
+        }
+    }
+
+    let mut lang_pairs: Vec<(String, usize)> = lang_counts.into_iter().collect();
+    lang_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let main_langs = if lang_pairs.is_empty() {
+        "plain-text".to_owned()
+    } else {
+        lang_pairs
+            .iter()
+            .take(4)
+            .map(|(l, c)| format!("{l} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let manifests_note = if manifests.is_empty() {
+        String::new()
+    } else {
+        format!(" Manifests: {}.", manifests.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+    };
+    let entrypoints_note = if entrypoints.is_empty() {
+        String::new()
+    } else {
+        format!(" Entrypoints: {}.", entrypoints.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+    };
+    let active_label = clean_active_file_label(active_file);
+
+    let purpose = workflow
+        .map(|w| w.purpose.clone())
+        .unwrap_or_else(|| infer_project_purpose(workspace_files, &[], &entrypoints));
+    let purpose_lead = format_purpose_lead_line(locale, &purpose);
+    let subsystems_note = if purpose.subsystems.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nSubsystems: {}.",
+            purpose.subsystems.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        )
+    };
+
+    match locale {
+        ReplyLocale::HindiDevanagari => {
+            let active_str = active_label
+                .as_deref()
+                .map(|p| format!(" खुली फ़ाइल: {p}।"))
+                .unwrap_or_default();
+            format!(
+                "{purpose_lead}{subsystems_note}\nप्रोजेक्ट जाँच ({total_files} फ़ाइलें): मुख्य भाषाएँ: {main_langs}।{manifests_note}{entrypoints_note}{active_str}\nअगला कदम: किसी फ़ाइल को पढ़ने, बदलने, कोड खोजने, या कंपाइल स्कैन चलाने के लिए कहें।"
+            )
+        }
+        ReplyLocale::Hinglish => {
+            let active_str = active_label
+                .as_deref()
+                .map(|p| format!(" Active file: {p}."))
+                .unwrap_or_default();
+            format!(
+                "{purpose_lead}{subsystems_note}\nProject check ({total_files} files): Main languages: {main_langs}.{manifests_note}{entrypoints_note}{active_str}\nNext: kisi file ko read ya edit karne, symbol search karne, ya compile scan chalane ko bolein."
+            )
+        }
+        ReplyLocale::English => {
+            let active_str = active_label
+                .as_deref()
+                .map(|p| format!(" Open file: {p}."))
+                .unwrap_or_default();
+            format!(
+                "{purpose_lead}{subsystems_note}\nProject check ({total_files} file{}): Main languages: {main_langs}.{manifests_note}{entrypoints_note}{active_str}\nNext: ask me to read or edit any file, search for symbols, or run a compile scan.",
+                if total_files == 1 { "" } else { "s" }
+            )
+        }
+    }
 }
 
 fn is_greeting_prompt(trimmed: &str, lower: &str) -> bool {
@@ -202,6 +736,8 @@ fn is_greeting_prompt(trimmed: &str, lower: &str) -> bool {
         "greetings",
         "namaste",
         "namaskar",
+        "kya haal",
+        "kya haal hai",
     ]
     .iter()
     .any(|g| {
@@ -209,21 +745,112 @@ fn is_greeting_prompt(trimmed: &str, lower: &str) -> bool {
             || lower.starts_with(&format!("{g} "))
             || lower.starts_with(&format!("{g},"))
             || lower.starts_with(&format!("{g}!"))
+            || lower.starts_with(&format!("{g}?"))
     });
     english_or_hinglish
         || trimmed.starts_with("नमस्ते")
         || trimmed.starts_with("नमस्कार")
+        || trimmed.starts_with("क्या हाल")
 }
 
 fn is_thanks_prompt(trimmed: &str, lower: &str) -> bool {
-    let ascii = ["thanks", "thank you", "thx", "ty", "shukriya", "dhanyavaad", "dhanyawad"]
-        .iter()
-        .any(|t| {
-            lower == *t
-                || lower.starts_with(&format!("{t} "))
-                || lower.starts_with(&format!("{t}!"))
-        });
+    let cleaned = lower
+        .trim_end_matches(|c: char| matches!(c, '!' | '?' | '.'))
+        .trim();
+    let ascii = [
+        "thanks",
+        "thank you",
+        "thx",
+        "ty",
+        "shukriya",
+        "dhanyavaad",
+        "dhanyawad",
+    ]
+    .iter()
+    .any(|t| {
+        cleaned == *t
+            || cleaned.starts_with(&format!("{t} "))
+            || cleaned.starts_with(&format!("{t},"))
+    });
     ascii || trimmed.contains("शुक्रिया") || trimmed.contains("धन्यवाद")
+}
+
+fn is_acknowledgment_prompt(trimmed: &str, lower: &str) -> bool {
+    let cleaned = lower
+        .trim_end_matches(|c: char| matches!(c, '!' | '?' | '.'))
+        .trim();
+    let cleaned_raw = trimmed
+        .trim_end_matches(|c: char| matches!(c, '।' | '!' | '?' | '.'))
+        .trim();
+
+    [
+        "ok",
+        "okay",
+        "okey",
+        "k",
+        "got it",
+        "understood",
+        "makes sense",
+        "sure",
+        "alright",
+        "cool",
+        "nice",
+        "great",
+        "sounds good",
+        "haan",
+        "han",
+        "ji",
+        "theek hai",
+        "thik hai",
+        "theek",
+        "thik",
+        "samajh gaya",
+        "samjha",
+        "accha",
+        "achha",
+        "acha",
+        "chalo",
+        "badhiya",
+        "badiya",
+    ]
+    .contains(&cleaned)
+        || [
+            "ठीक है",
+            "ठीक",
+            "हाँ",
+            "जी",
+            "समझ गया",
+            "अच्छा",
+            "बढ़िया",
+        ]
+        .contains(&cleaned_raw)
+}
+
+fn is_identity_prompt(trimmed: &str, lower: &str) -> bool {
+    [
+        "who are you",
+        "what are you",
+        "what can you do",
+        "tell me about yourself",
+        "how can you help",
+        "tum kaun ho",
+        "aap kaun ho",
+        "tum kon ho",
+        "aap kon ho",
+        "tum kya kar sakte",
+        "aap kya kar sakte",
+        "kya kar sakte ho",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || [
+            "आप कौन हैं",
+            "तुम कौन हो",
+            "आप क्या कर सकते हैं",
+            "तुम क्या कर सकते हो",
+        ]
+        .iter()
+        .any(|p| trimmed.contains(p))
 }
 
 fn is_wellbeing_prompt(trimmed: &str, lower: &str) -> bool {
@@ -235,14 +862,9 @@ fn is_wellbeing_prompt(trimmed: &str, lower: &str) -> bool {
         || trimmed.contains("कैसे हैं")
 }
 
-fn is_help_prompt(trimmed: &str, lower: &str) -> bool {
-    lower.contains("help")
-        || lower.contains("what can you do")
-        || lower.contains("how does this work")
-        || lower.contains("madad")
-        || lower.contains("kya kar sakte")
-        || trimmed.contains("मदद")
-        || trimmed.contains("क्या कर सकते")
+fn is_explicit_help_command(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    trimmed == "/help" || trimmed.starts_with("/help ")
 }
 
 fn is_explain_prompt(trimmed: &str, lower: &str) -> bool {
@@ -264,8 +886,88 @@ fn is_explain_prompt(trimmed: &str, lower: &str) -> bool {
         || trimmed.contains("बताओ")
 }
 
-fn build_scoped_conversational_reply_with_workflow(
+fn answer_general_coding_question(
+    lower: &str,
+    locale: ReplyLocale,
+) -> Option<String> {
+    if contains_ascii_word(lower, "borrow")
+        || contains_ascii_word(lower, "lifetime")
+        || (contains_ascii_word(lower, "rust")
+            && (contains_ascii_word(lower, "ownership")
+                || contains_ascii_word(lower, "mut")
+                || contains_ascii_word(lower, "reference")))
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "Rust में एक समय पर या तो कई अपरिवर्तनीय रेफ़रेंस (&T) या फिर केवल एक परिवर्तनीय रेफ़रेंस (&mut T) हो सकता है। बॉरो एरर ठीक करने के लिए म्यूटेबल स्कोप छोटा रखें या अलग फ़ंक्शन में बाँटें।".to_owned(),
+            ReplyLocale::Hinglish => "Rust mein ek waqt par ya toh multiple shared references (&T) ho sakte hain ya sirf ek mutable reference (&mut T). Borrow error fix karne ke liye mutable borrow ka scope chhota rakhein ya logic chhote helper function mein split karein.".to_owned(),
+            ReplyLocale::English => "In Rust, a value can have multiple shared references (&T) or one exclusive mutable reference (&mut T) at a time. To fix borrow checker errors, shorten the mutable borrow's scope, clone small values when needed, or extract independent fields/helpers.".to_owned(),
+        });
+    }
+
+    if contains_ascii_word(lower, "async")
+        || contains_ascii_word(lower, "await")
+        || contains_ascii_word(lower, "tokio")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "`async` फ़ंक्शन तुरंत चलने के बजाय Future लौटाते हैं—`.await` करने पर ही निष्पादन आगे बढ़ता है। थ्रेड ब्लॉक होने से बचाने के लिए `async` के अंदर नॉन-ब्लॉकिंग I/O रखें।".to_owned(),
+            ReplyLocale::Hinglish => "`async` functions Future return karte hain aur `.await` karne par hi execute hote hain. Blocking calls ko async task ke andar directly chalane se runtime stall ho sakta hai, isliye heavy sync kaam offload rakhein.".to_owned(),
+            ReplyLocale::English => "`async` functions return a lazy Future/Promise that runs when awaited. Keep blocking I/O or heavy CPU loops off the async executor thread so UI/IPC tasks stay responsive.".to_owned(),
+        });
+    }
+
+    if contains_ascii_word(lower, "react")
+        || contains_ascii_word(lower, "useeffect")
+        || contains_ascii_word(lower, "usestate")
+        || contains_ascii_word(lower, "typescript")
+        || contains_ascii_word(lower, "tsx")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "React में स्टेट अपडेट एसिंक्रोनस और बैच होते हैं, इसलिए अगले रेंडर में नया मान दिखता है। अपडेट के लिए फ़ंक्शनल सेटर (`setX(prev => ...)`) और `useEffect` में सही डिपेंडेंसी ऐरे इस्तेमाल करें।".to_owned(),
+            ReplyLocale::Hinglish => "React mein state updates batched hote hain aur next render mein reflect hote hain—previous state par depend ho toh `setX(prev => ...)` use karein, aur TypeScript props/events strictly type rakhein.".to_owned(),
+            ReplyLocale::English => "React state updates are batched and visible on the next render, so use functional updaters (`setState(prev => ...)`) when deriving from prior state and keep `useEffect` cleanup/dependencies accurate.".to_owned(),
+        });
+    }
+
+    if contains_ascii_word(lower, "tauri") || contains_ascii_word(lower, "ipc") {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "Tauri में फ्रंटएंड सीधे `invoke('command_name', args)` से Rust कमांड चलाता है—बिना किसी लोकलहोस्ट पोर्ट या HTTP सर्वर के।".to_owned(),
+            ReplyLocale::Hinglish => "Tauri mein UI direct `invoke('command_name', args)` se Rust backend ko call karta hai, bina kisi localhost port ya HTTP server ke.".to_owned(),
+            ReplyLocale::English => "In Tauri, the React UI communicates directly with Rust commands over native `invoke` IPC—no localhost HTTP/WebSocket ports required.".to_owned(),
+        });
+    }
+
+    if contains_ascii_word(lower, "git")
+        || contains_ascii_word(lower, "commit")
+        || contains_ascii_word(lower, "merge")
+        || contains_ascii_word(lower, "rebase")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "Git में सुरक्षित कार्यप्रवाह के लिए छोटे फ़ोकस्ड कमिट रखें, कमिट से पहले डिफ़ जाँचें, और साझा ब्रांच पर `rebase` के बजाय `merge` प्राथमिकता दें।".to_owned(),
+            ReplyLocale::Hinglish => "Git mein small focused commits rakhein, apply se pehle diff review karein, aur shared branches par force-push rewrite se bachein.".to_owned(),
+            ReplyLocale::English => "In Git, keep commits focused, review staged diffs before committing, and avoid rewriting history on shared branches.".to_owned(),
+        });
+    }
+
+    if contains_ascii_word(lower, "json")
+        || contains_ascii_word(lower, "toml")
+        || contains_ascii_word(lower, "cargo")
+        || contains_ascii_word(lower, "gradle")
+        || contains_ascii_word(lower, "cmake")
+        || contains_ascii_word(lower, "rust")
+    {
+        return Some(match locale {
+            ReplyLocale::HindiDevanagari => "यह बिल्ड या कॉन्फ़िगरेशन विषय से जुड़ा है—यदि आप प्रोजेक्ट जाँचना चाहते हैं तो Compile बटन दबाएँ या किसी विशिष्ट फ़ाइल का नाम लिखें।".to_owned(),
+            ReplyLocale::Hinglish => "Yeh coding/build configuration topic hai—agar aap specific syntax ya project file check karana chahte hain toh file ka naam ya code snippet batayein.".to_owned(),
+            ReplyLocale::English => "For language, manifest, or build config questions (Cargo, package.json, Gradle, CMake, or JSON/TOML), share the exact snippet or file name and I can inspect or explain it directly.".to_owned(),
+        });
+    }
+
+    None
+}
+
+fn build_scoped_conversational_reply_with_context(
     prompt: &str,
+    workspace_name: Option<&str>,
     active_file: Option<&str>,
     _language: &str,
     workspace_files: &[String],
@@ -277,31 +979,134 @@ fn build_scoped_conversational_reply_with_workflow(
     let active_role = active_file.map(describe_file_role);
     let role_label = active_role.as_ref().map(|r| r.role_label);
 
-    let raw = if is_greeting_prompt(trimmed, &lower) {
-        format_conversational_reply(locale, ConversationalKind::Greeting, active_file, role_label, None)
-    } else if is_thanks_prompt(trimmed, &lower) {
-        format_conversational_reply(locale, ConversationalKind::Thanks, active_file, role_label, None)
-    } else if is_wellbeing_prompt(trimmed, &lower) {
-        format_conversational_reply(locale, ConversationalKind::Wellbeing, active_file, role_label, None)
-    } else if is_help_prompt(trimmed, &lower) {
-        format_conversational_reply(locale, ConversationalKind::Help, active_file, role_label, None)
-    } else if is_folder_overview_query(trimmed) {
-        let brief = workflow
-            .map(FolderWorkflowSummary::compact_brief)
-            .unwrap_or_else(|| summarize_workspace_files_brief(workspace_files));
-        format_conversational_reply(
+    let raw = if is_explicit_help_command(&lower) {
+        format_conversational_reply_with_workspace(
             locale,
-            ConversationalKind::FolderOverview,
+            ConversationalKind::Help,
+            workspace_name,
             active_file,
             role_label,
-            Some(&brief),
+            None,
+        )
+    } else if is_greeting_prompt(trimmed, &lower) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::Greeting,
+            workspace_name,
+            active_file,
+            role_label,
+            None,
+        )
+    } else if is_identity_prompt(trimmed, &lower) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::Identity,
+            workspace_name,
+            active_file,
+            role_label,
+            None,
+        )
+    } else if is_project_knowledge_query(trimmed) {
+        let has_files =
+            !workspace_files.is_empty() || workflow.is_some_and(|w| w.total_files_scanned > 0);
+        if has_files {
+            format_workflow_learn_reply(locale, workspace_files, workflow)
+        } else {
+            format_conversational_reply_with_workspace(
+                locale,
+                ConversationalKind::ProjectKnowledge,
+                workspace_name,
+                active_file,
+                role_label,
+                None,
+            )
+        }
+    } else if is_thanks_prompt(trimmed, &lower) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::Thanks,
+            workspace_name,
+            active_file,
+            role_label,
+            None,
+        )
+    } else if is_acknowledgment_prompt(trimmed, &lower) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::Acknowledgment,
+            workspace_name,
+            active_file,
+            role_label,
+            None,
+        )
+    } else if is_wellbeing_prompt(trimmed, &lower) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::Wellbeing,
+            workspace_name,
+            active_file,
+            role_label,
+            None,
+        )
+    } else if [
+        "how can i improve",
+        "improve this project",
+        "what can i add",
+        "next features",
+        "kya sudhar",
+        "kya add kar",
+        "ideas do",
+        "deep explain",
+        "architecture",
+        "repo graph",
+        "symbol index",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        let mut mem = BTreeMap::new();
+        for f in workspace_files {
+            mem.insert(f.clone(), String::new());
+        }
+        let ws_label = workspace_name.unwrap_or("workspace");
+        let graph = build_repo_graph_from_memory(ws_label, &mem);
+        let index = build_symbol_index_from_memory(&mem);
+        if lower.contains("deep explain")
+            || lower.contains("architecture")
+            || lower.contains("repo graph")
+            || lower.contains("symbol index")
+        {
+            format_repo_graph_summary(&graph, Some(&index), locale)
+        } else {
+            let mode = if lower.contains("add") || lower.contains("feature") || lower.contains("idea")
+            {
+                AdvisorMode::Brainstorm
+            } else {
+                AdvisorMode::Improve
+            };
+            let report = build_advisor_report(&graph, &index);
+            format_advisor_reply(&report, locale, mode)
+        }
+    } else if is_workflow_learn_query(trimmed) {
+        format_workflow_learn_reply(locale, workspace_files, workflow)
+    } else if is_project_check_or_overview_query(trimmed) {
+        format_project_summary_reply(locale, active_file, workspace_files, workflow)
+    } else if let Some(answer) = answer_general_coding_question(&lower, locale) {
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::CodingGuidance,
+            workspace_name,
+            active_file,
+            role_label,
+            Some(&answer),
         )
     } else if let Some((sample, role)) = find_mentioned_file_role(&lower) {
         let rules = compact_rules_summary(sample);
         let detail = format!("{} {rules}", role.workflow_hint);
-        format_conversational_reply(
+        format_conversational_reply_with_workspace(
             locale,
             ConversationalKind::ActiveFileSummary,
+            workspace_name,
             Some(sample),
             Some(role.role_label),
             Some(&detail),
@@ -310,27 +1115,55 @@ fn build_scoped_conversational_reply_with_workflow(
         if is_explain_prompt(trimmed, &lower) {
             let rules = compact_rules_summary(path);
             let detail = format!("{} {rules}", role.workflow_hint);
-            format_conversational_reply(
+            format_conversational_reply_with_workspace(
                 locale,
                 ConversationalKind::ActiveFileSummary,
+                workspace_name,
                 Some(path),
                 Some(role.role_label),
                 Some(&detail),
             )
         } else {
-            format_conversational_reply(
+            format_conversational_reply_with_workspace(
                 locale,
                 ConversationalKind::General,
+                workspace_name,
                 Some(path),
                 Some(role.role_label),
                 None,
             )
         }
     } else {
-        format_conversational_reply(locale, ConversationalKind::General, None, None, None)
+        format_conversational_reply_with_workspace(
+            locale,
+            ConversationalKind::General,
+            workspace_name,
+            None,
+            None,
+            None,
+        )
     };
 
     sanitize_assistant_reply(&raw)
+}
+
+/// Produces a concise, natural conversational reply in Hindi, Hinglish, or English
+/// with explicit workspace name, file-role, coding-rules, and project awareness.
+pub fn scoped_conversational_reply_with_workspace(
+    prompt: &str,
+    workspace_name: Option<&str>,
+    active_file: Option<&str>,
+    language: &str,
+    workspace_files: &[String],
+) -> String {
+    build_scoped_conversational_reply_with_context(
+        prompt,
+        workspace_name,
+        active_file,
+        language,
+        workspace_files,
+        None,
+    )
 }
 
 /// Produces a concise, natural conversational reply in Hindi, Hinglish, or English
@@ -341,8 +1174,9 @@ pub fn scoped_conversational_reply(
     language: &str,
     workspace_files: &[String],
 ) -> String {
-    build_scoped_conversational_reply_with_workflow(
+    build_scoped_conversational_reply_with_context(
         prompt,
+        None,
         active_file,
         language,
         workspace_files,
@@ -481,8 +1315,9 @@ pub fn handle_chat_turn(
         .unwrap_or("plain-text");
 
     if matches!(intent, UserIntent::AnswerOnly) {
-        let reply = build_scoped_conversational_reply_with_workflow(
+        let reply = build_scoped_conversational_reply_with_context(
             prompt,
+            Some(safe_ws),
             req.active_file_path.as_deref(),
             language,
             &workspace_files,
@@ -532,7 +1367,7 @@ pub fn handle_chat_turn(
         proposed_content: None,
     };
 
-    let action = match execute_intent(&intent, &exec_ctx, &normalized) {
+    let action = match execute_intent(&intent, &exec_ctx, prompt) {
         Ok(res) => res,
         Err(msg) => {
             return ChatTurnResponse {
@@ -746,5 +1581,533 @@ mod tests {
         );
         assert!(hindi.ok);
         assert!(hindi.reply.contains("नमस्ते"));
+    }
+
+    #[test]
+    fn project_check_typos_and_hinglish_never_return_static_help_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/workspaces/demo/src")).unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/Cargo.toml"),
+            "[package]\nname=\"demo\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/src/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        for prompt in [
+            "check",
+            "chack",
+            "cek",
+            "audit",
+            "inspect project",
+            "scan",
+            "verify",
+            "build check",
+            "project dekho",
+            "check this project",
+        ] {
+            let reply = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "demo".into(),
+                    active_file_path: Some("src/main.rs".into()),
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(reply.ok, "prompt '{prompt}' failed");
+            assert!(
+                !reply.reply.contains("Ask me to inspect or edit a file"),
+                "prompt '{prompt}' returned static help fallback: {}",
+                reply.reply
+            );
+            assert!(
+                reply.reply.contains("2 file") || reply.reply.contains("2 files"),
+                "prompt '{prompt}' missing file count: {}",
+                reply.reply
+            );
+            assert!(
+                reply.reply.contains("rust"),
+                "prompt '{prompt}' missing main language: {}",
+                reply.reply
+            );
+            assert!(
+                reply.reply.contains("src/main.rs"),
+                "prompt '{prompt}' missing active open file: {}",
+                reply.reply
+            );
+        }
+
+        let fallback = scoped_conversational_reply(
+            "check this project",
+            Some("local_paths/workspaces/demo/src/main.rs"),
+            "rust",
+            &["Cargo.toml".into(), "src/main.rs".into()],
+        );
+        assert!(!fallback.contains("Ask me to inspect or edit a file"));
+        assert!(fallback.contains("2 files"));
+        assert!(fallback.contains("src/main.rs"));
+    }
+
+    #[test]
+    fn learns_workflow_and_reports_compile_diagnostics_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/workspaces/demo/src")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/demo/app_ui_windows/src")).unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/Cargo.toml"),
+            "[package]\nname=\"demo\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/package.json"),
+            r#"{"name":"demo","scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/src/main.rs"),
+            "mod missing_mod;\nfn main() {\n  // TODO: wire handler\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/demo/app_ui_windows/src/App.tsx"),
+            "export function App() { return (<div>ok</div>; }\n",
+        )
+        .unwrap();
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        for prompt in [
+            "learn this project workflow",
+            "understand workflow",
+            "project structure",
+            "how is this project built",
+            "workflow samjho",
+            "project ka workflow",
+        ] {
+            let reply = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "demo".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(reply.ok, "workflow prompt '{prompt}' failed");
+            assert!(!reply.reply.contains("Ask me to inspect or edit a file"));
+            assert!(reply.reply.contains("Cargo.toml"));
+            assert!(reply.reply.contains("package.json"));
+        }
+
+        for prompt in ["compile", "build errors", "unresolved", "errors batao"] {
+            let reply = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "demo".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(reply.ok, "compile prompt '{prompt}' failed");
+            assert!(reply.reply.contains("Errors:") && reply.reply.contains("Unresolved:"));
+            assert!(reply.reply.contains("App.tsx"));
+            assert!(reply.reply.contains("missing_mod"));
+        }
+    }
+
+    #[test]
+    fn explains_video_editor_purpose_first_across_hinglish_english_and_hindi() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/workspaces/vid/crates/codecs")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/vid/crates/timeline")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/vid/crates/render")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/vid/android/jni")).unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+
+        fs::write(
+            root.join("local_paths/workspaces/vid/Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/codecs\",\"crates/timeline\",\"crates/render\"]\n[dependencies]\nwgpu=\"0.20\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/vid/README.md"),
+            "# NovaCut Studio\nHardware-accelerated multi-track video editing engine.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/vid/crates/codecs/demux_mp4.rs"),
+            "pub fn demux() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/vid/crates/timeline/track_audio.rs"),
+            "pub fn mix() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/vid/crates/render/gpu_compositor.rs"),
+            "pub fn draw() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/vid/android/jni/mediacodec_bridge.kt"),
+            "class MediaCodecBridge {}\n",
+        )
+        .unwrap();
+
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        let hinglish = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "is project mein kya karte hain".into(),
+                active_workspace_id: "vid".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(hinglish.ok);
+        assert!(hinglish.reply.to_ascii_lowercase().contains("video editing"));
+        assert!(hinglish.reply.contains("Subsystems:"));
+        assert!(hinglish.reply.contains("MediaCodec"));
+
+        let english = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "what does this project do".into(),
+                active_workspace_id: "vid".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(english.ok);
+        assert!(english.reply.starts_with("This project"));
+        assert!(english.reply.to_ascii_lowercase().contains("video editing"));
+        assert!(english.reply.contains("Data flow:"));
+
+        let hindi = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "इस प्रोजेक्ट में क्या करते हैं".into(),
+                active_workspace_id: "vid".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(hindi.ok);
+        assert!(hindi.reply.contains("वीडियो एडिटिंग"));
+    }
+
+    #[test]
+    fn basic_chat_layers_and_project_knowledge_never_return_static_help_except_on_slash_help() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/workspaces/empty_ws")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/novacut/crates/codecs")).unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/Cargo.toml"),
+            "[package]\nname=\"novacut\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/crates/codecs/timeline.rs"),
+            "pub fn cut() {}\n",
+        )
+        .unwrap();
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        // Loaded workspace basic chat prompts never trigger static help fallback
+        for prompt in [
+            "hi",
+            "hello",
+            "namaste",
+            "kya haal",
+            "who are you",
+            "what can you do",
+            "tum kya kar sakte ho",
+            "ok",
+            "thanks",
+            "haan",
+            "theek hai",
+            "samajh gaya",
+            "how does async work in rust?",
+            "tell me something unclear xyzabc",
+        ] {
+            let res = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "novacut".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(res.ok, "prompt '{prompt}' failed");
+            assert!(
+                !res.reply.contains("Ask me to inspect or edit a file"),
+                "prompt '{prompt}' leaked static help fallback: {}",
+                res.reply
+            );
+        }
+
+        // Greeting includes active workspace name
+        let greet = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "hi".into(),
+                active_workspace_id: "novacut".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(greet.reply.contains("novacut"));
+
+        // Loaded project-knowledge prompts summarize domain purpose
+        for prompt in [
+            "do you know anything about this project",
+            "is project ke baare mein kya pata hai",
+            "what is this",
+        ] {
+            let res = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "novacut".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(res.ok);
+            assert!(res.reply.to_ascii_lowercase().contains("video editing"));
+        }
+
+        // Empty workspace gives clear notice that no folder/files are loaded
+        let empty_know = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "do you know anything about this project".into(),
+                active_workspace_id: "empty_ws".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(empty_know.ok);
+        assert!(empty_know.reply.contains("No project folder"));
+
+        // Explicit /help IS allowed to show the example guidance
+        let help = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "/help".into(),
+                active_workspace_id: "novacut".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(help.ok);
+        assert!(help.reply.contains("Ask me to inspect or edit a file"));
+    }
+
+    #[test]
+    fn phase30_advisor_deep_explain_and_search_disambiguation_work_end_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/workspaces/novacut/crates/codecs/src")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/novacut/crates/timeline/src"))
+            .unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/novacut/crates/render/src")).unwrap();
+        fs::create_dir_all(root.join("local_paths/workspaces/empty_ws")).unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+
+        fs::write(
+            root.join("local_paths/workspaces/novacut/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/codecs\", \"crates/timeline\", \"crates/render\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/crates/codecs/Cargo.toml"),
+            "[package]\nname = \"novacut-codecs\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/crates/codecs/src/lib.rs"),
+            "pub fn decode_frame() {\n    // TODO: support AV1 hardware decode\n}\npub fn mux_mp4() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/crates/timeline/src/stub.rs"),
+            "pub fn sync_error_state() { /* error literal */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("local_paths/workspaces/novacut/crates/render/src/wgpu_pass.rs"),
+            "mod missing_shader_pass;\npub fn render_frame() {\n    unimplemented!()\n}\n",
+        )
+        .unwrap();
+
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        // 1. Open-ended improve & brainstorm prompts produce two clearly separated sections with evidence + domain ideas
+        for prompt in [
+            "How can I improve this project?",
+            "What can I add?",
+            "Next features?",
+            "Is project mein kya sudhar karein?",
+            "Kya add kar sakta hoon?",
+            "Ideas do",
+        ] {
+            let res = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: prompt.into(),
+                    active_workspace_id: "novacut".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(res.ok, "prompt '{prompt}' failed: {}", res.reply);
+            assert!(
+                res.reply.contains("1. Evidence-Based Fixes & Improvements:"),
+                "missing section 1 for '{prompt}': {}",
+                res.reply
+            );
+            assert!(
+                res.reply.contains("2. Domain-Aware Ideas:"),
+                "missing section 2 for '{prompt}': {}",
+                res.reply
+            );
+            assert!(
+                res.reply.contains("crates/codecs/src/lib.rs:2")
+                    || res.reply.contains("crates/render/src/wgpu_pass.rs:3"),
+                "missing concrete file:line evidence for '{prompt}': {}",
+                res.reply
+            );
+            assert!(
+                !res.reply.contains("Ask me to inspect or edit a file")
+                    && !res.reply.contains("Workspace novacut is active"),
+                "prompt '{prompt}' fell back to generic help: {}",
+                res.reply
+            );
+        }
+
+        // 2. Deep explain / architecture summarizes RepoGraph + SymbolIndex
+        let deep = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "deep explain".into(),
+                active_workspace_id: "novacut".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(deep.ok);
+        assert!(deep.reply.contains("novacut-codecs"));
+        assert!(deep.reply.contains("video-editor"));
+
+        // 3. Unquoted "find errors" / "bugs nikalo" -> CompileDiagnostics, quoted 'find "error"' -> literal SearchCode
+        for diag_prompt in ["find errors", "errors dhoondo", "bugs nikalo", "find issues"] {
+            let res = handle_chat_turn(
+                &guard,
+                root,
+                &ChatTurnRequest {
+                    prompt: diag_prompt.into(),
+                    active_workspace_id: "novacut".into(),
+                    active_file_path: None,
+                    engine_mode: ChatEngineMode::Running,
+                    used_ram_mb: 128,
+                    max_ram_mb: 512,
+                },
+            );
+            assert!(res.ok);
+            assert!(
+                res.reply.contains("Unresolved:") || res.reply.contains("Compile scan"),
+                "'{diag_prompt}' did not run diagnostics: {}",
+                res.reply
+            );
+            assert!(res.reply.contains("missing_shader_pass"));
+        }
+
+        let literal = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "find \"error\"".into(),
+                active_workspace_id: "novacut".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(literal.ok);
+        assert!(literal.reply.contains("Found") && literal.reply.contains("error"));
+
+        // 4. Empty workspace never returns "Workspace empty_ws is active..."
+        let empty_improve = handle_chat_turn(
+            &guard,
+            root,
+            &ChatTurnRequest {
+                prompt: "How can I improve this project?".into(),
+                active_workspace_id: "empty_ws".into(),
+                active_file_path: None,
+                engine_mode: ChatEngineMode::Running,
+                used_ram_mb: 128,
+                max_ram_mb: 512,
+            },
+        );
+        assert!(empty_improve.ok);
+        assert!(empty_improve.reply.contains("0 files"));
+        assert!(!empty_improve.reply.contains("Workspace empty_ws is active"));
     }
 }

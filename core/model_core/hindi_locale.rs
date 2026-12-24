@@ -13,9 +13,13 @@ pub enum ReplyLocale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationalKind {
     Greeting,
+    Identity,
+    ProjectKnowledge,
+    Acknowledgment,
     Thanks,
     Wellbeing,
     Help,
+    CodingGuidance,
     FolderOverview,
     ActiveFileSummary,
     General,
@@ -26,6 +30,16 @@ const HINGLISH_MARKERS: &[&str] = &[
     "namaskar",
     "kaise",
     "kya",
+    "haal",
+    "tum",
+    "aap",
+    "kaun",
+    "kon",
+    "sakte",
+    "sakta",
+    "sakti",
+    "hoon",
+    "hu",
     "karo",
     "karein",
     "karen",
@@ -42,7 +56,30 @@ const HINGLISH_MARKERS: &[&str] = &[
     "hai",
     "hain",
     "mein",
-    "me",
+    "baare",
+    "pata",
+    "haan",
+    "han",
+    "theek",
+    "thik",
+    "gaya",
+    "gayi",
+    "gaye",
+    "samajh",
+    "samjha",
+    "accha",
+    "achha",
+    "acha",
+    "kuch",
+    "nahi",
+    "nhi",
+    "ji",
+    "bhi",
+    "aage",
+    "abhi",
+    "chalo",
+    "badhiya",
+    "badiya",
     "andar",
     "naya",
     "nayi",
@@ -57,10 +94,35 @@ const HINGLISH_MARKERS: &[&str] = &[
     "dhanyavaad",
     "dhanyawad",
     "samjhao",
+    "samjho",
+    "ka",
     "madad",
     "kaam",
     "sabhi",
     "saare",
+    "dekho",
+    "jaanch",
+    "jaancho",
+    "karte",
+    "karti",
+    "karta",
+    "hota",
+    "hoti",
+    "yeh",
+    "ye",
+    "kis",
+    "sudhar",
+    "sudharein",
+    "dhoondo",
+    "dhoondho",
+    "nikalo",
+    "sakoon",
+    "sakun",
+    "jodein",
+    "jodo",
+    "behtar",
+    "sujhav",
+    "vistaar",
 ];
 
 fn contains_devanagari(text: &str) -> bool {
@@ -127,17 +189,103 @@ pub fn normalize_for_intent_routing(prompt: &str) -> String {
         ("ढूंढो", " search "),
         ("खोजो", " search "),
         ("बिल्ड चेक करो", " verify build "),
+        ("वर्कफ़्लो समझो", " learn workflow "),
+        ("वर्कफ्लो समझो", " learn workflow "),
+        ("प्रोजेक्ट का वर्कफ़्लो", " learn workflow "),
+        ("प्रोजेक्ट का वर्कफ्लो", " learn workflow "),
+        ("प्रोजेक्ट स्ट्रक्चर", " project structure "),
+        ("इस प्रोजेक्ट में क्या करते हैं", " learn workflow "),
+        ("इस प्रोजेक्ट के बारे में क्या पता है", " learn workflow "),
+        ("इस प्रोजेक्ट के बारे में", " learn workflow "),
+        ("यह प्रोजेक्ट क्या करता है", " learn workflow "),
+        ("प्रोजेक्ट का काम क्या है", " learn workflow "),
+        ("प्रोजेक्ट समझो", " learn workflow "),
+        ("यह क्या है", " learn workflow "),
+        ("कंपाइल करो", " compile "),
+        ("त्रुटियाँ ढूंढो", " find errors "),
+        ("एरर ढूंढो", " find errors "),
+        ("बग निकालो", " find bugs "),
+        ("एरर बताओ", " build errors "),
+        ("एरर्स बताओ", " build errors "),
+        ("प्रोजेक्ट सुधार", " improve project "),
+        ("कैसे सुधारें", " improve project "),
+        ("नए फीचर", " next features "),
+        ("आइडिया दो", " brainstorm ideas "),
+        ("विस्तार से समझाओ", " deep explain "),
+        ("आर्किटेक्चर", " architecture "),
+        ("प्रोजेक्ट देखो", " verify build "),
+        ("फ़ोल्डर देखो", " verify build "),
+        ("प्रोजेक्ट जाँच", " verify build "),
         ("चेक करो", " verify build "),
+        ("जाँचो", " verify build "),
         ("योजना बनाओ", " plan first "),
         ("पहले प्लान", " plan first "),
         ("समझाओ", " explain "),
+        ("समझो", " understand "),
         ("फ़ाइल", " file "),
         ("फाइल", " file "),
         ("ke andar", " inside "),
+        ("is project ke baare mein kya pata hai", " learn workflow "),
+        ("iss project ke baare mein kya pata hai", " learn workflow "),
+        ("is project ke baare me kya pata hai", " learn workflow "),
+        ("project ke baare mein kya pata", " learn workflow "),
+        ("is project ke baare mein", " learn workflow "),
+        ("iss project ke baare mein", " learn workflow "),
         ("ke baare mein", " explain "),
+        ("is project mein kya karte hain", " learn workflow "),
+        ("is project me kya karte hain", " learn workflow "),
+        ("iss project mein kya karte hain", " learn workflow "),
+        ("iss project me kya karte hain", " learn workflow "),
+        ("project mein kya karte hain", " learn workflow "),
+        ("project me kya karte hain", " learn workflow "),
+        ("kya karte hain", " learn workflow "),
+        ("kya karta hai", " learn workflow "),
+        ("project ka kaam kya hai", " learn workflow "),
+        ("video editor samjho", " learn workflow "),
+        ("project samjho", " learn workflow "),
+        ("workflow samjho", " learn workflow "),
+        ("project ka workflow", " learn workflow "),
+        ("project ko detail mein samjhao", " deep explain "),
+        ("detail mein samjhao", " deep explain "),
+        ("is project mein kya sudhar karein", " improve project "),
+        ("iss project mein kya sudhar karein", " improve project "),
+        ("is project me kya sudhar karein", " improve project "),
+        ("kya sudhar karein", " improve project "),
+        ("kaise sudharein", " improve project "),
+        ("kya add kar sakta hoon", " brainstorm ideas "),
+        ("kya add kar sakti hoon", " brainstorm ideas "),
+        ("kya add kar sakte hain", " brainstorm ideas "),
+        ("kya naya add karein", " brainstorm ideas "),
+        ("kya jodein", " brainstorm ideas "),
+        ("ideas do", " brainstorm ideas "),
+        ("idea do", " brainstorm ideas "),
+        ("samjho", " understand "),
+        ("errors dhoondo", " find errors "),
+        ("errors dhundo", " find errors "),
+        ("error dhoondo", " find errors "),
+        ("error dhundo", " find errors "),
+        ("bugs nikalo", " find bugs "),
+        ("bug nikalo", " find bugs "),
+        ("bugs dhoondo", " find bugs "),
+        ("bugs dhundo", " find bugs "),
+        ("issues nikalo", " find issues "),
+        ("issues dhoondo", " find issues "),
+        ("errors batao", " build errors "),
+        ("error batao", " build errors "),
+        ("bugs batao", " find bugs "),
+        ("errors check karo", " build errors "),
+        ("compile check karo", " compile "),
+        ("compile karo", " compile "),
         ("build check karo", " verify build "),
-        ("compile check karo", " verify build "),
+        ("project dekho", " verify build "),
+        ("folder dekho", " verify build "),
+        ("workspace dekho", " verify build "),
         ("check karo", " verify build "),
+        ("chack karo", " verify build "),
+        ("cek karo", " verify build "),
+        ("audit karo", " verify build "),
+        ("scan karo", " verify build "),
+        ("inspect karo", " verify build "),
         ("verify karo", " verify build "),
         ("naya txt file", " new txt file "),
         ("nayi txt file", " new txt file "),
@@ -155,6 +303,8 @@ pub fn normalize_for_intent_routing(prompt: &str) -> String {
         ("update karo", " update "),
         ("edit karo", " edit "),
         ("change karo", " edit "),
+        ("dhoondo", " search "),
+        ("dhoondho", " search "),
         ("dhundo", " search "),
         ("dhundho", " search "),
         ("khojo", " search "),
@@ -205,10 +355,11 @@ pub fn normalize_for_intent_routing(prompt: &str) -> String {
     cleaned_tokens.join(" ")
 }
 
-/// Formats conversational replies in Hindi, Hinglish, or English cleanly.
-pub fn format_conversational_reply(
+/// Formats conversational replies in Hindi, Hinglish, or English with optional workspace name awareness.
+pub fn format_conversational_reply_with_workspace(
     locale: ReplyLocale,
     kind: ConversationalKind,
+    workspace_name: Option<&str>,
     active_file: Option<&str>,
     role_label: Option<&str>,
     detail: Option<&str>,
@@ -216,29 +367,99 @@ pub fn format_conversational_reply(
     let file_short = active_file
         .and_then(|p| p.replace('\\', "/").rsplit('/').next().map(str::to_owned))
         .filter(|s| !s.is_empty());
+    let ws_label = workspace_name.map(str::trim).filter(|s| !s.is_empty());
 
     match (locale, kind) {
-        (ReplyLocale::HindiDevanagari, ConversationalKind::Greeting) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
+        (ReplyLocale::HindiDevanagari, ConversationalKind::Greeting) => match (ws_label, file_short, role_label) {
+            (Some(ws), Some(name), Some(role)) => format!(
+                "नमस्ते! सक्रिय कार्यक्षेत्र {ws} है और {name} ({role}) खुला है। बताइए क्या मदद करूँ?"
+            ),
+            (Some(ws), Some(name), None) => format!(
+                "नमस्ते! सक्रिय कार्यक्षेत्र {ws} है और {name} खुला है। बताइए क्या मदद करूँ?"
+            ),
+            (Some(ws), None, _) => format!(
+                "नमस्ते! सक्रिय कार्यक्षेत्र {ws} लोड है। बताइए आज क्या काम करना है?"
+            ),
+            (None, Some(name), Some(role)) => format!(
                 "नमस्ते! अभी {name} ({role}) खुला है। बताइए क्या देखना, बदलना या बनाना है?"
             ),
-            (Some(name), None) => format!("नमस्ते! अभी {name} खुला है। बताइए क्या मदद करूँ?"),
+            (None, Some(name), None) => format!("नमस्ते! अभी {name} खुला है। बताइए क्या मदद करूँ?"),
             _ => "नमस्ते! बताइए आज किस फ़ाइल या काम में मदद करूँ?".to_owned(),
         },
-        (ReplyLocale::Hinglish, ConversationalKind::Greeting) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
+        (ReplyLocale::Hinglish, ConversationalKind::Greeting) => match (ws_label, file_short, role_label) {
+            (Some(ws), Some(name), Some(role)) => format!(
+                "Namaste! Active workspace {ws} hai aur {name} ({role}) khula hai. Batayein kya madad karun?"
+            ),
+            (Some(ws), Some(name), None) => format!(
+                "Namaste! Active workspace {ws} hai aur {name} khula hai. Batayein kya madad karun?"
+            ),
+            (Some(ws), None, _) => format!(
+                "Namaste! Active workspace {ws} load hai. Batayein kis file ya kaam mein madad karun?"
+            ),
+            (None, Some(name), Some(role)) => format!(
                 "Namaste! Abhi {name} ({role}) khula hai. Batayein kya inspect, edit, ya create karna hai?"
             ),
-            (Some(name), None) => format!("Namaste! Abhi {name} khula hai. Batayein kya karna hai?"),
+            (None, Some(name), None) => format!("Namaste! Abhi {name} khula hai. Batayein kya karna hai?"),
             _ => "Namaste! Batayein kis file ya kaam mein madad karun?".to_owned(),
         },
-        (ReplyLocale::English, ConversationalKind::Greeting) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
+        (ReplyLocale::English, ConversationalKind::Greeting) => match (ws_label, file_short, role_label) {
+            (Some(ws), Some(name), Some(role)) => format!(
+                "Hi! Active workspace is {ws} with {name} ({role}) open. Tell me what you'd like to do."
+            ),
+            (Some(ws), Some(name), None) => format!(
+                "Hi! Active workspace is {ws} with {name} open. How can I help?"
+            ),
+            (Some(ws), None, _) => format!(
+                "Hi! Active workspace is {ws}. What would you like to work on?"
+            ),
+            (None, Some(name), Some(role)) => format!(
                 "Hi! I have {name} ({role}) open if you want to inspect or update it, or tell me what else you'd like to do."
             ),
-            (Some(name), None) => format!("Hi! I have {name} open. Tell me what you'd like to do."),
-            _ => "Hi! What would you like to work on?".to_owned(),
+            (None, Some(name), None) => format!("Hi! I have {name} open. Tell me what you'd like to do."),
+            _ => "Hi! How can I help you today?".to_owned(),
         },
+
+        (ReplyLocale::HindiDevanagari, ConversationalKind::Identity) => {
+            "मैं आपका लोकल कोडिंग वर्कबेंच सहायक हूँ। मैं फ़ाइलें पढ़, बदल और बना सकता हूँ, प्रोजेक्ट का काम और वर्कफ़्लो समझा सकता हूँ, कंपाइल स्कैन से एरर जाँच सकता हूँ, और बदलावों का डिफ़ रिव्यू तैयार कर सकता हूँ।".to_owned()
+        }
+        (ReplyLocale::Hinglish, ConversationalKind::Identity) => {
+            "Main aapka local coding workbench assistant hoon. Main files read, edit aur create kar sakta hoon, project ka domain aur workflow samjha sakta hoon, compile scan se errors check kar sakta hoon, aur diff review stage kar sakta hoon.".to_owned()
+        }
+        (ReplyLocale::English, ConversationalKind::Identity) => {
+            "I'm your local coding workbench assistant. I can read, edit, or create files, summarize the project's purpose and workflow, run compile diagnostics scans, and stage diff reviews.".to_owned()
+        }
+
+        (ReplyLocale::HindiDevanagari, ConversationalKind::ProjectKnowledge) => {
+            if let Some(info) = detail.filter(|s| !s.trim().is_empty()) {
+                info.to_owned()
+            } else {
+                "अभी कोई प्रोजेक्ट फ़ोल्डर या फ़ाइलें लोड नहीं हैं। बाईं ओर से फ़ोल्डर खोलें या नई फ़ाइल बनाएँ।".to_owned()
+            }
+        }
+        (ReplyLocale::Hinglish, ConversationalKind::ProjectKnowledge) => {
+            if let Some(info) = detail.filter(|s| !s.trim().is_empty()) {
+                info.to_owned()
+            } else {
+                "Abhi koi project folder ya files load nahi hain. Left side se Open Folder karke folder kholein ya nayi file banayein.".to_owned()
+            }
+        }
+        (ReplyLocale::English, ConversationalKind::ProjectKnowledge) => {
+            if let Some(info) = detail.filter(|s| !s.trim().is_empty()) {
+                info.to_owned()
+            } else {
+                "No project folder or files are loaded yet. Open a folder from the Explorer or create a file so I can inspect the project.".to_owned()
+            }
+        }
+
+        (ReplyLocale::HindiDevanagari, ConversationalKind::Acknowledgment) => {
+            "ठीक है! बताइए अगला काम क्या करना है।".to_owned()
+        }
+        (ReplyLocale::Hinglish, ConversationalKind::Acknowledgment) => {
+            "Theek hai! Batayein aage kya karna hai.".to_owned()
+        }
+        (ReplyLocale::English, ConversationalKind::Acknowledgment) => {
+            "Got it! Let me know what you'd like to do next.".to_owned()
+        }
 
         (ReplyLocale::HindiDevanagari, ConversationalKind::Thanks) => {
             "स्वागत है! बताइए अगला काम क्या करना है।".to_owned()
@@ -250,24 +471,42 @@ pub fn format_conversational_reply(
             "You're welcome! Let me know what you'd like to do next.".to_owned()
         }
 
-        (ReplyLocale::HindiDevanagari, ConversationalKind::Wellbeing) => {
-            "मैं बिल्कुल ठीक हूँ और मदद के लिए तैयार हूँ। बताइए कौन-सी फ़ाइल देखनी या बनानी है?".to_owned()
-        }
-        (ReplyLocale::Hinglish, ConversationalKind::Wellbeing) => {
-            "Main bilkul theek hoon aur madad ke liye ready hoon. Batayein kaun-si file dekhni, banani, ya edit karni hai?".to_owned()
-        }
-        (ReplyLocale::English, ConversationalKind::Wellbeing) => {
-            "Doing well and ready to help. Tell me what file to inspect, create, or edit.".to_owned()
-        }
+        (ReplyLocale::HindiDevanagari, ConversationalKind::Wellbeing) => match ws_label {
+            Some(ws) => format!("मैं बिल्कुल ठीक हूँ! सक्रिय कार्यक्षेत्र {ws} तैयार है। बताइए क्या करना है?"),
+            None => "मैं बिल्कुल ठीक हूँ और मदद के लिए तैयार हूँ। बताइए क्या करना है?".to_owned(),
+        },
+        (ReplyLocale::Hinglish, ConversationalKind::Wellbeing) => match ws_label {
+            Some(ws) => format!("Main bilkul theek hoon! Active workspace {ws} ready hai. Batayein kya madad karun?"),
+            None => "Main bilkul theek hoon aur madad ke liye ready hoon. Batayein kya madad karun?".to_owned(),
+        },
+        (ReplyLocale::English, ConversationalKind::Wellbeing) => match ws_label {
+            Some(ws) => format!("Doing well and ready to help with {ws}. What would you like to do?"),
+            None => "Doing well and ready to help. What would you like to work on?".to_owned(),
+        },
 
         (ReplyLocale::HindiDevanagari, ConversationalKind::Help) => {
-            "मैं फ़ाइल पढ़ और समझा सकता हूँ, नई फ़ाइल बना सकता हूँ (जैसे \"नई txt फ़ाइल बनाओ\"), बदलाव कर सकता हूँ, कोड खोज सकता हूँ और बिल्ड जाँच सकता हूँ।".to_owned()
+            "किसी फ़ाइल को देखने या बदलने, नई फ़ाइल बनाने (जैसे \"नई txt फ़ाइल बनाओ\"), कोड खोजने, या बिल्ड जाँचने के लिए लिखें।".to_owned()
         }
         (ReplyLocale::Hinglish, ConversationalKind::Help) => {
-            "Main files padh aur samjha sakta hoon, nayi file bana sakta hoon (jaise \"naya txt file banao\"), edits stage kar sakta hoon, code search kar sakta hoon, aur build check kar sakta hoon.".to_owned()
+            "Kisi file ko padhne ya edit karne, nayi file banane (jaise \"naya txt file banao\"), symbol search karne, ya build check karne ke liye likhein.".to_owned()
         }
         (ReplyLocale::English, ConversationalKind::Help) => {
-            "I can read or explain files, create new files (such as \"create notes.txt\"), apply single-file edits or multi-file batch reviews, search workspace symbols, and run build checks.".to_owned()
+            "Ask me to inspect or edit a file, create a new file (for example \"create notes.txt\"), search for a symbol, or check the build.".to_owned()
+        }
+
+        (locale, ConversationalKind::CodingGuidance) => {
+            if let Some(answer) = detail.filter(|s| !s.trim().is_empty()) {
+                answer.to_owned()
+            } else {
+                format_conversational_reply_with_workspace(
+                    locale,
+                    ConversationalKind::General,
+                    workspace_name,
+                    active_file,
+                    role_label,
+                    None,
+                )
+            }
         }
 
         (locale, ConversationalKind::FolderOverview) => {
@@ -295,25 +534,45 @@ pub fn format_conversational_reply(
             }
         }
 
-        (ReplyLocale::HindiDevanagari, ConversationalKind::General) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
-                "अभी {name} ({role}) खुला है। इसे समझाने, बदलने, नई फ़ाइल बनाने, या बिल्ड जाँचने के लिए लिखें।"
+        (ReplyLocale::HindiDevanagari, ConversationalKind::General) => match (ws_label, file_short, role_label) {
+            (_, Some(name), Some(role)) => format!(
+                "अभी {name} ({role}) खुला है। आप इस फ़ाइल के बारे में पूछ सकते हैं, बदलाव बता सकते हैं, या कोई कोडिंग प्रश्न पूछ सकते हैं।"
             ),
-            _ => "किसी फ़ाइल को पढ़ने, नई फ़ाइल बनाने (जैसे \"नई txt फ़ाइल बनाओ\"), कोड खोजने, या बिल्ड जाँचने के लिए लिखें।".to_owned(),
+            (Some(ws), None, _) => format!(
+                "सक्रिय कार्यक्षेत्र {ws} खुला है। आप प्रोजेक्ट का उद्देश्य, फ़ाइलें, कंपाइल जाँच, या कोई कोडिंग प्रश्न पूछ सकते हैं।"
+            ),
+            _ => "कृपया थोड़ा स्पष्ट बताएँ कि आप क्या करना चाहते हैं—आप कोई कोडिंग प्रश्न पूछ सकते हैं या काम करने के लिए कोई फ़ोल्डर खोल सकते हैं।".to_owned(),
         },
-        (ReplyLocale::Hinglish, ConversationalKind::General) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
-                "Abhi {name} ({role}) khula hai. Isse explain ya edit karne, nayi file banane, ya build check karne ko bolein."
+        (ReplyLocale::Hinglish, ConversationalKind::General) => match (ws_label, file_short, role_label) {
+            (_, Some(name), Some(role)) => format!(
+                "Abhi {name} ({role}) khula hai. Aap is file ke baare mein poochh sakte hain, edit bata sakte hain, ya koi coding sawal poochh sakte hain."
             ),
-            _ => "Kisi file ko padhne, edit karne, nayi file banane (jaise \"naya txt file banao\"), search karne, ya build check karne ke liye likhein.".to_owned(),
+            (Some(ws), None, _) => format!(
+                "Active workspace {ws} open hai. Aap is project ka kaam, files, compile scan, ya koi coding sawal poochh sakte hain."
+            ),
+            _ => "Thoda clear batayein kya karna hai—aap koi coding sawal poochh sakte hain ya folder kholkar project check kara sakte hain.".to_owned(),
         },
-        (ReplyLocale::English, ConversationalKind::General) => match (file_short, role_label) {
-            (Some(name), Some(role)) => format!(
-                "I'm looking at {name} ({role}). Ask me to explain or edit it, create a new file, or check the build."
+        (ReplyLocale::English, ConversationalKind::General) => match (ws_label, file_short, role_label) {
+            (_, Some(name), Some(role)) => format!(
+                "I have {name} ({role}) open. You can ask about this file, request a change, or ask a general coding question."
             ),
-            _ => "Ask me to inspect or edit a file, create a new file (for example \"create notes.txt\"), search for a symbol, or check the build.".to_owned(),
+            (Some(ws), None, _) => format!(
+                "Workspace {ws} is active. You can ask what this project does, check a specific file, run a compile scan, or ask a coding question."
+            ),
+            _ => "Could you share a bit more detail? You can ask a coding question or open a project folder so I can inspect it.".to_owned(),
         },
     }
+}
+
+/// Formats conversational replies in Hindi, Hinglish, or English cleanly.
+pub fn format_conversational_reply(
+    locale: ReplyLocale,
+    kind: ConversationalKind,
+    active_file: Option<&str>,
+    role_label: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    format_conversational_reply_with_workspace(locale, kind, None, active_file, role_label, detail)
 }
 
 /// Localizes concise action completion replies into Hindi/Hinglish while preserving English details.
@@ -373,6 +632,13 @@ mod tests {
             detect_locale("create new txt file inside folder"),
             ReplyLocale::English
         );
+        assert_eq!(
+            detect_locale("tell me what this project does"),
+            ReplyLocale::English
+        );
+        assert_eq!(detect_locale("kya haal"), ReplyLocale::Hinglish);
+        assert_eq!(detect_locale("tum kya kar sakte ho"), ReplyLocale::Hinglish);
+        assert_eq!(detect_locale("samajh gaya"), ReplyLocale::Hinglish);
     }
 
     #[test]
@@ -391,18 +657,75 @@ mod tests {
 
         let build = normalize_for_intent_routing("build check karo");
         assert!(build.to_ascii_lowercase().contains("verify build"));
+
+        assert_eq!(detect_locale("project dekho"), ReplyLocale::Hinglish);
+        let dekho = normalize_for_intent_routing("project dekho");
+        assert!(dekho.to_ascii_lowercase().contains("verify build"));
+
+        assert_eq!(detect_locale("workflow samjho"), ReplyLocale::Hinglish);
+        let wf = normalize_for_intent_routing("workflow samjho");
+        assert!(wf.to_ascii_lowercase().contains("learn workflow"));
+
+        assert_eq!(
+            detect_locale("is project mein kya karte hain"),
+            ReplyLocale::Hinglish
+        );
+        let purpose_hi = normalize_for_intent_routing("is project mein kya karte hain");
+        assert!(purpose_hi.to_ascii_lowercase().contains("learn workflow"));
+
+        assert_eq!(detect_locale("video editor samjho"), ReplyLocale::Hinglish);
+        let vid_hi = normalize_for_intent_routing("video editor samjho");
+        assert!(vid_hi.to_ascii_lowercase().contains("learn workflow"));
+
+        let err = normalize_for_intent_routing("errors batao");
+        assert!(err.to_ascii_lowercase().contains("build errors"));
+
+        assert_eq!(detect_locale("errors dhoondo"), ReplyLocale::Hinglish);
+        let dhoondo = normalize_for_intent_routing("errors dhoondo");
+        assert!(dhoondo.to_ascii_lowercase().contains("find errors"));
+
+        assert_eq!(detect_locale("bugs nikalo"), ReplyLocale::Hinglish);
+        let nikalo = normalize_for_intent_routing("bugs nikalo");
+        assert!(nikalo.to_ascii_lowercase().contains("find bugs"));
+
+        assert_eq!(
+            detect_locale("Is project mein kya sudhar karein?"),
+            ReplyLocale::Hinglish
+        );
+        let sudhar = normalize_for_intent_routing("Is project mein kya sudhar karein?");
+        assert!(sudhar.to_ascii_lowercase().contains("improve project"));
     }
 
     #[test]
     fn formats_localized_conversational_and_action_replies() {
-        let hi = format_conversational_reply(
+        let hi = format_conversational_reply_with_workspace(
             ReplyLocale::HindiDevanagari,
             ConversationalKind::Greeting,
+            Some("NovaCut"),
             None,
             None,
             None,
         );
         assert!(hi.contains("नमस्ते"));
+        assert!(hi.contains("NovaCut"));
+
+        let gen = format_conversational_reply(
+            ReplyLocale::English,
+            ConversationalKind::General,
+            None,
+            None,
+            None,
+        );
+        assert!(!gen.contains("Ask me to inspect or edit a file"));
+
+        let help = format_conversational_reply(
+            ReplyLocale::English,
+            ConversationalKind::Help,
+            None,
+            None,
+            None,
+        );
+        assert!(help.contains("Ask me to inspect or edit a file"));
 
         let hg = localize_action_reply(
             ReplyLocale::Hinglish,

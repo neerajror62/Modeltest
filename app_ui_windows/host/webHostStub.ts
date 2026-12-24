@@ -16,10 +16,29 @@ import type {
   FileTreeNode,
   HostSnapshot,
   PluginSummary,
+  ProjectScanReport,
   ReleaseReadinessSummary,
   RuntimeReadiness,
   WorkspaceSummary,
 } from './bridge';
+import {
+  buildBasicOrProjectChatReply,
+  buildImprovementAdvisorReport,
+  buildRepoGraphFromFiles,
+  buildSymbolIndexFromFiles,
+  buildWorkflowSummary,
+  classifyWorkbenchPrompt,
+  detectReplyLocale,
+  extractLiteralSearchQuery,
+  formatAdvisorReply,
+  formatCompileDiagnosticsReply,
+  formatDeepExplainReply,
+  formatProjectCheckSummary,
+  isBasicConversationalPrompt,
+  isQuotedOrWordLiteralSearch,
+  scanInMemoryProjectFiles,
+  type WorkbenchIntentKind,
+} from '../src/state/projectCheckIntent';
 
 const STORAGE_KEY = 'winengine_web_host_state_v1';
 const MODEL_RAM_MB = 320;
@@ -496,6 +515,7 @@ function handleWorkspaceAction(action: Record<string, unknown>): unknown {
         throw new Error('Workspace not found.');
       }
       persisted.active_workspace_id = id;
+      localFolderFiles.clear();
       savePersistedState(persisted);
       return { ok: true, snapshot: getSnapshot() };
     }
@@ -1022,11 +1042,24 @@ async function handleChatMessage(
     cancelledRequests.delete(requestId);
     return { ok: false, reply: 'Chat was cancelled.', affectedFiles: [], hasDiff: false };
   }
+  const locale = detectReplyLocale(trimmed);
   if (engineState === 'PAUSED') {
-    return { ok: false, reply: 'Resume the engine to send a message.', affectedFiles: [], hasDiff: false };
+    const reply =
+      locale === 'hindi'
+        ? 'संदेश भेजने के लिए इंजन को Resume करें।'
+        : locale === 'hinglish'
+          ? 'Message bhejne ke liye engine ko Resume karein.'
+          : 'Resume the engine to send a message.';
+    return { ok: false, reply, affectedFiles: [], hasDiff: false };
   }
   if (engineState === 'OFF') {
-    return { ok: false, reply: 'Turn on the engine first.', affectedFiles: [], hasDiff: false };
+    const reply =
+      locale === 'hindi'
+        ? 'पहले इंजन चालू करें (On दबाएँ)।'
+        : locale === 'hinglish'
+          ? 'Pehle engine On karein.'
+          : 'Turn on the engine first.';
+    return { ok: false, reply, affectedFiles: [], hasDiff: false };
   }
 
   await new Promise((resolve) => setTimeout(resolve, 140));
@@ -1049,20 +1082,141 @@ async function handleChatMessage(
     return rel;
   };
 
-  if (trimmed === '/check' || trimmed === '/verify' || trimmed === '/build') {
-    const checked = workspaceKeys.filter((k) => /\.(rs|ts|tsx|js|jsx|json|css)$/i.test(k));
+  const runWorkspaceProjectCheck = () => {
+    const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
+    const visibleMap: Record<string, string> = {};
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
+    }
+    const checked = visibleKeys.filter((k) => /\.(rs|ts|tsx|js|jsx|json|css)$/i.test(k));
     const issues = checked
       .map((rel) => verifyWorkspaceFileSyntax(rel, files[rel]))
       .filter((msg): msg is string => msg !== null);
     return {
       ok: true,
-      reply:
-        issues.length === 0
-          ? `Build check passed for ${checked.length} workspace file${checked.length === 1 ? '' : 's'}.`
-          : `Build check found issues in: ${issues.join(', ')}.`,
-      affectedFiles: checked,
+      reply: formatProjectCheckSummary({
+        prompt: trimmed,
+        filePaths: visibleKeys,
+        activeFilePath: relActive,
+        filesMap: visibleMap,
+        passedCount: checked.length - issues.length,
+        issues,
+      }),
+      affectedFiles: checked.length > 0 ? checked : visibleKeys.slice(0, 10),
       hasDiff: false,
     };
+  };
+
+  const runWorkspaceLearnWorkflow = () => {
+    const visibleMap: Record<string, string> = {};
+    const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
+    }
+    const manifestsAndEntries = visibleKeys.filter((k) =>
+      /(?:cargo\.toml|package\.json|tsconfig\.json|build\.gradle(?:\.kts)?|cmakelists\.txt|main\.rs|lib\.rs|app\.tsx|main\.tsx|index\.ts)$/i.test(
+        k,
+      ),
+    );
+    return {
+      ok: true,
+      reply: buildWorkflowSummary({
+        prompt: trimmed,
+        filePaths: visibleKeys,
+        filesMap: visibleMap,
+      }),
+      affectedFiles: (manifestsAndEntries.length > 0 ? manifestsAndEntries : visibleKeys).slice(0, 12),
+      hasDiff: false,
+    };
+  };
+
+  const runWorkspaceCompileDiagnostics = () => {
+    const visibleMap: Record<string, string> = {};
+    for (const rel of workspaceKeys) {
+      if (checkPathAllowed(`${prefix}${rel}`) && !isBlockedIntentPath(rel, ws.id)) {
+        visibleMap[rel] = files[rel];
+      }
+    }
+    const report = scanInMemoryProjectFiles(visibleMap);
+    const affected: string[] = [];
+    for (const item of [...report.errors, ...report.unresolved]) {
+      if (!affected.includes(item.filePath) && affected.length < 15) {
+        affected.push(item.filePath);
+      }
+    }
+    return {
+      ok: true,
+      reply: formatCompileDiagnosticsReply({ prompt: trimmed, report }),
+      affectedFiles: affected,
+      hasDiff: false,
+    };
+  };
+
+  const runWorkspaceAdvisor = (mode: 'improve' | 'brainstorm') => {
+    const visibleKeys = workspaceKeys.filter(
+      (rel) => checkPathAllowed(`${prefix}${rel}`) && !isBlockedIntentPath(rel, ws.id),
+    );
+    const visibleMap: Record<string, string> = {};
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
+    }
+    const graph = buildRepoGraphFromFiles({
+      workspaceName: ws.name || ws.id,
+      filePaths: visibleKeys,
+      filesMap: visibleMap,
+    });
+    const index = buildSymbolIndexFromFiles(visibleMap);
+    const report = buildImprovementAdvisorReport({ graph, index });
+    const affected: string[] = [];
+    for (const f of [...index.markers.map((m) => m.filePath), ...graph.entrypoints, ...visibleKeys]) {
+      if (f && !affected.includes(f) && affected.length < 12) affected.push(f);
+    }
+    return {
+      ok: true,
+      reply: formatAdvisorReply({ prompt: trimmed, report, mode }),
+      affectedFiles: affected,
+      hasDiff: false,
+    };
+  };
+
+  const runWorkspaceDeepExplain = () => {
+    const visibleKeys = workspaceKeys.filter(
+      (rel) => checkPathAllowed(`${prefix}${rel}`) && !isBlockedIntentPath(rel, ws.id),
+    );
+    const visibleMap: Record<string, string> = {};
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
+    }
+    const graph = buildRepoGraphFromFiles({
+      workspaceName: ws.name || ws.id,
+      filePaths: visibleKeys,
+      filesMap: visibleMap,
+    });
+    const index = buildSymbolIndexFromFiles(visibleMap);
+    const affected: string[] = [];
+    for (const f of [...graph.entrypoints, ...graph.packages.map((p) => p.manifestPath), ...visibleKeys]) {
+      if (f && !affected.includes(f) && affected.length < 12) affected.push(f);
+    }
+    return {
+      ok: true,
+      reply: formatDeepExplainReply({ prompt: trimmed, graph, index }),
+      affectedFiles: affected,
+      hasDiff: false,
+    };
+  };
+
+  const runClassifiedWorkbenchAction = (kind: WorkbenchIntentKind) => {
+    if (kind === 'deep_explain') return runWorkspaceDeepExplain();
+    if (kind === 'idea_brainstorm') return runWorkspaceAdvisor('brainstorm');
+    if (kind === 'improve_project') return runWorkspaceAdvisor('improve');
+    if (kind === 'learn_workflow') return runWorkspaceLearnWorkflow();
+    if (kind === 'compile_diagnostics') return runWorkspaceCompileDiagnostics();
+    return runWorkspaceProjectCheck();
+  };
+
+  const slashIntent = classifyWorkbenchPrompt(trimmed);
+  if (trimmed.startsWith('/') && slashIntent) {
+    return runClassifiedWorkbenchAction(slashIntent);
   }
 
   if (trimmed.startsWith('/batch ')) {
@@ -1155,7 +1309,7 @@ async function handleChatMessage(
 
   // Search shortcut
   if (trimmed.startsWith('/search ') || trimmed.startsWith('/find ') || trimmed.startsWith('/grep ')) {
-    const query = trimmed.replace(/^\/(search|find|grep)\s+/i, '').trim();
+    const query = extractLiteralSearchQuery(trimmed);
     if (!query) {
       return { ok: false, reply: 'Enter a search term.', affectedFiles: [], hasDiff: false };
     }
@@ -1182,20 +1336,32 @@ async function handleChatMessage(
     };
   }
 
-  if (/\b(verify build|check build|run check|typecheck|cargo check|compile|check for errors)\b/i.test(lower)) {
-    const checked = workspaceKeys.filter((k) => /\.(rs|ts|tsx|js|jsx|json|css)$/i.test(k));
-    const issues = checked
-      .map((rel) => verifyWorkspaceFileSyntax(rel, files[rel]))
-      .filter((msg): msg is string => msg !== null);
+  if (isBasicConversationalPrompt(trimmed, pathCandidates.length > 0)) {
+    const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
+    const visibleMap: Record<string, string> = {};
+    for (const rel of visibleKeys) {
+      visibleMap[rel] = files[rel];
+    }
+    const activeRole = relActive ? describeFileRole(relActive) : null;
+    const chatRes = buildBasicOrProjectChatReply({
+      prompt: trimmed,
+      workspaceName: ws.name || ws.id,
+      filePaths: visibleKeys,
+      activeFilePath: relActive,
+      activeFileRole: activeRole?.roleLabel ?? null,
+      filesMap: visibleMap,
+    });
     return {
       ok: true,
-      reply:
-        issues.length === 0
-          ? `Build check passed for ${checked.length} workspace file${checked.length === 1 ? '' : 's'}.`
-          : `Build check found issues in: ${issues.join(', ')}.`,
-      affectedFiles: checked,
+      reply: chatRes.reply,
+      affectedFiles: chatRes.affectedFiles,
       hasDiff: false,
     };
+  }
+
+  const classifiedIntent = classifyWorkbenchPrompt(trimmed, { hasFileTarget: pathCandidates.length > 0 });
+  if (classifiedIntent) {
+    return runClassifiedWorkbenchAction(classifiedIntent);
   }
 
   if (trimmed === '/create' || trimmed.startsWith('/create ') || isCreateIntentPrompt(lower)) {
@@ -1277,7 +1443,10 @@ async function handleChatMessage(
     };
   }
 
-  if (trimmed.startsWith('/edit ') || /\b(edit|update|modify|change|refactor|fix|patch|append|insert|add)\b/i.test(lower)) {
+  if (
+    !isQuotedOrWordLiteralSearch(trimmed) &&
+    (trimmed.startsWith('/edit ') || /\b(edit|update|modify|change|refactor|fix|patch|append|insert|add)\b/i.test(lower))
+  ) {
     const target = pathCandidates.find((p) => p in files) ?? relActive;
     if (target && target in files && !isBlockedIntentPath(target, ws.id)) {
       const before = files[target];
@@ -1304,7 +1473,7 @@ async function handleChatMessage(
   }
 
   if (/\b(search|find|grep|where is|look for|locate)\b/i.test(lower) && pathCandidates.length === 0) {
-    const query = trimmed.replace(/^(search for|search|find all references to|find|grep|where is|look for|locate)\s+/i, '').trim().replace(/[?"'`]+$/g, '');
+    const query = extractLiteralSearchQuery(trimmed);
     if (query) {
       const qLower = query.toLowerCase();
       const hits: string[] = [];
@@ -1345,104 +1514,61 @@ async function handleChatMessage(
     }
   }
 
+  const visibleKeys = workspaceKeys.filter((rel) => checkPathAllowed(`${prefix}${rel}`));
+  const visibleMap: Record<string, string> = {};
+  for (const rel of visibleKeys) {
+    visibleMap[rel] = files[rel];
+  }
   const activeName = activeFilePath ? activeFilePath.split('/').at(-1) ?? activeFilePath : null;
   const activeContent = relActive ? files[relActive] : undefined;
-
-  const isGreeting =
-    /^(hi|hello|hey|good morning|good afternoon|good evening|greetings)\b[!.?,\s]*$/i.test(trimmed) ||
-    /^(hi|hello|hey)\b[,!\s]/i.test(trimmed);
-
-  if (isGreeting) {
-    if (activeName) {
-      const role = describeFileRole(activeName);
-      return {
-        ok: true,
-        reply: `Hi! I have ${activeName} (${role.roleLabel}) open if you want to inspect or update it, or tell me what else you'd like to do.`,
-        affectedFiles: [],
-        hasDiff: false,
-      };
-    }
-    return {
-      ok: true,
-      reply: 'Hi! What would you like to work on?',
-      affectedFiles: [],
-      hasDiff: false,
-    };
-  }
-
-  if (/^(thanks|thank you|thx|ty)\b[!.?\s]*$/i.test(lower)) {
-    return {
-      ok: true,
-      reply: "You're welcome! Let me know what you'd like to do next.",
-      affectedFiles: [],
-      hasDiff: false,
-    };
-  }
-
-  if (/\b(how are you|how's it going)\b/i.test(lower)) {
-    return {
-      ok: true,
-      reply: 'Doing well and ready to help. Tell me what file to inspect, create, or edit.',
-      affectedFiles: [],
-      hasDiff: false,
-    };
-  }
-
-  if (/^(help|what can you do|how does this work)\b/i.test(lower)) {
-    return {
-      ok: true,
-      reply:
-        'I can read or explain files, create new files (such as "create notes.txt"), apply single-file edits or multi-file batch reviews, search workspace symbols, and run build checks.',
-      affectedFiles: [],
-      hasDiff: false,
-    };
-  }
+  const activeRole = activeName ? describeFileRole(activeName) : null;
 
   const mentionedRole = findMentionedFileRole(lower);
-  if (mentionedRole) {
-    return {
-      ok: true,
-      reply: `${mentionedRole.sample} is a ${mentionedRole.info.roleLabel} file. ${mentionedRole.info.workflowHint}`,
-      affectedFiles: [],
-      hasDiff: false,
-    };
-  }
+  const mentionedFileDetail = mentionedRole
+    ? `${mentionedRole.sample} is a ${mentionedRole.info.roleLabel} file. ${mentionedRole.info.workflowHint}`
+    : null;
 
-  if (activeName && activeContent !== undefined) {
-    const role = describeFileRole(activeName);
+  let activeFileDetail: string | null = null;
+  if (
+    activeName &&
+    activeContent !== undefined &&
+    activeRole &&
+    /\b(explain|summary|summarize|overview|what is|describe|review|workflow|lines?)\b/i.test(lower)
+  ) {
     const lineCount = activeContent.replace(/\r\n/g, '\n').split('\n').length;
-    if (/\b(explain|summary|summarize|overview|what is|describe|review|workflow|lines?)\b/i.test(lower)) {
-      let detail = `${activeName} is a ${role.roleLabel} file (${lineCount} line${lineCount === 1 ? '' : 's'}). ${role.workflowHint}`;
-      if (activeName.endsWith('.json')) {
-        try {
-          const parsed = JSON.parse(activeContent) as Record<string, unknown>;
-          const keys = Object.keys(parsed);
-          if (keys.length > 0) detail += ` Top-level keys: ${keys.join(', ')}.`;
-        } catch {
-          // Non-JSON or partial draft content; keep role summary.
-        }
+    let detail = `${activeName} is a ${activeRole.roleLabel} file (${lineCount} line${lineCount === 1 ? '' : 's'}). ${activeRole.workflowHint}`;
+    if (activeName.endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(activeContent) as Record<string, unknown>;
+        const keys = Object.keys(parsed);
+        if (keys.length > 0) detail += ` Top-level keys: ${keys.join(', ')}.`;
+      } catch {
+        // Non-JSON or partial draft content; keep role summary.
       }
-      return {
-        ok: true,
-        reply: detail,
-        affectedFiles: [],
-        hasDiff: false,
-      };
     }
-
-    return {
-      ok: true,
-      reply: `I'm looking at ${activeName} (${role.roleLabel}). Ask me to explain or edit it, create a new file, or check the build.`,
-      affectedFiles: [],
-      hasDiff: false,
-    };
+    activeFileDetail = detail;
   }
+
+  const fallbackIntent = classifyWorkbenchPrompt(trimmed, { hasFileTarget: pathCandidates.length > 0 });
+  if (fallbackIntent) {
+    return runClassifiedWorkbenchAction(fallbackIntent);
+  }
+
+  const chatReply = buildBasicOrProjectChatReply({
+    prompt: trimmed,
+    workspaceName: ws.name || ws.id,
+    filePaths: visibleKeys,
+    activeFilePath: relActive,
+    activeFileRole: activeRole?.roleLabel ?? null,
+    activeFileDetail,
+    mentionedFileDetail,
+    filesMap: visibleMap,
+  });
 
   return {
     ok: true,
-    reply:
-      'Ask me to inspect or edit a file, create a new file (for example "create notes.txt"), search for a symbol, or check the build.',
-    affectedFiles: [],
+    reply: chatReply.reply,
+    affectedFiles: chatReply.affectedFiles,
     hasDiff: false,
   };
 }
@@ -1581,6 +1707,87 @@ async function readLocalFileInBrowser(relativePath: string): Promise<string> {
   return text;
 }
 
+function isSensitiveScannerPath(rel: string, wsId: string): boolean {
+  const lower = rel.trim().replaceAll('\\', '/').toLowerCase();
+  if (!lower || lower.startsWith('/') || lower.split('/').some((seg) => seg === '..' || seg === '.')) {
+    return true;
+  }
+  const segments = lower.split('/');
+  if (
+    segments.some(
+      (seg) =>
+        seg === '.git' ||
+        seg === '.hg' ||
+        seg === '.svn' ||
+        seg === 'node_modules' ||
+        seg === 'target' ||
+        seg === 'dist' ||
+        seg === 'build' ||
+        seg === '.gradle' ||
+        seg === '.env' ||
+        seg.startsWith('.env.') ||
+        seg === 'restricted_paths.json' ||
+        seg === 'restricted_paths.override.json' ||
+        seg === 'workspaces_registry.json' ||
+        seg === 'plugins_registry.json',
+    )
+  ) {
+    return true;
+  }
+  const privateAreas = [
+    'local_paths/backups',
+    'local_paths/batch_plans',
+    'local_paths/chat_memory',
+    'local_paths/journal',
+    'local_paths/logs',
+    'local_paths/models',
+    'local_paths/mounts',
+    'local_paths/plugins',
+    'local_paths/quarantine',
+    'local_paths/release_gates',
+    'local_paths/rom_cache',
+    'local_paths/terminals',
+  ];
+  if (privateAreas.some((area) => lower === area || lower.startsWith(`${area}/`))) {
+    return true;
+  }
+  return isBlockedIntentPath(rel, wsId);
+}
+
+async function scanProjectDiagnosticsInBrowser(useLocalFolder: boolean): Promise<ProjectScanReport> {
+  const wsId = activeWorkspace().id;
+  if (useLocalFolder && localFolderFiles.size > 0) {
+    const filesMap: Record<string, string> = {};
+    let totalBytes = 0;
+    const sortedEntries = Array.from(localFolderFiles.entries()).sort(([a], [b]) => a.localeCompare(b));
+    for (const [rel, file] of sortedEntries) {
+      if (Object.keys(filesMap).length >= 512 || totalBytes >= 4 * 1024 * 1024) break;
+      if (isSensitiveScannerPath(rel, wsId) || !checkPathAllowed(rel)) continue;
+      if (file.size > MAX_FILE_BYTES) continue;
+      try {
+        const text = await file.text();
+        if (!text.includes('\0')) {
+          filesMap[rel] = text;
+          totalBytes += text.length;
+        }
+      } catch {
+        // Ignore unreadable browser file entry
+      }
+    }
+    return scanInMemoryProjectFiles(filesMap);
+  }
+
+  const wsFiles = activeFiles();
+  const prefix = `local_paths/workspaces/${wsId}/`;
+  const filesMap: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(wsFiles)) {
+    if (!isSensitiveScannerPath(rel, wsId) && checkPathAllowed(`${prefix}${rel}`)) {
+      filesMap[rel] = content;
+    }
+  }
+  return scanInMemoryProjectFiles(filesMap);
+}
+
 export async function invokeWebHost<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   switch (command) {
     case 'get_snapshot':
@@ -1661,6 +1868,9 @@ export async function invokeWebHost<T>(command: string, args: Record<string, unk
 
     case 'read_local_file':
       return (await readLocalFileInBrowser(String(args.relativePath ?? ''))) as T;
+
+    case 'scan_project_diagnostics':
+      return (await scanProjectDiagnosticsInBrowser(Boolean(args.useLocalFolder))) as T;
 
     default:
       throw new Error(`Unsupported command: ${command}`);
