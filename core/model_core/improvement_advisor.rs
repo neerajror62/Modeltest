@@ -59,8 +59,40 @@ fn find_subsystem_target(graph: &RepoGraph, keywords: &[&str], fallback: &str) -
     fallback.to_owned()
 }
 
+fn is_xml_or_resource_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    lower.ends_with(".xml")
+        || base == "androidmanifest.xml"
+        || lower.contains("/res/layout/")
+        || lower.contains("/res/values")
+        || lower.contains("/res/drawable")
+}
+
+fn find_concrete_domain_target(graph: &RepoGraph, keywords: &[&str], fallback: &str) -> String {
+    for path in &graph.scanned_files {
+        let lower = path.to_ascii_lowercase();
+        if is_xml_or_resource_path(&lower) {
+            continue;
+        }
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return path.clone();
+        }
+    }
+    for ep in &graph.entrypoints {
+        let lower = ep.to_ascii_lowercase();
+        if is_xml_or_resource_path(&lower) {
+            continue;
+        }
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return ep.clone();
+        }
+    }
+    find_subsystem_target(graph, keywords, fallback)
+}
+
 fn push_fix(fixes: &mut Vec<ImprovementItem>, area: &str, evidence: String, recommendation: String) {
-    if fixes.len() >= 6 {
+    if fixes.len() >= 5 {
         return;
     }
     if !fixes.iter().any(|f| f.evidence == evidence) {
@@ -77,40 +109,40 @@ fn build_domain_ideas(graph: &RepoGraph) -> Vec<DomainIdeaItem> {
     match domain {
         "video-editor" => vec![
             DomainIdeaItem {
-                title: "Hardware/software codec fallback matrix".to_owned(),
-                target_area: find_subsystem_target(
+                title: "Timeline & playback controller separation".to_owned(),
+                target_area: find_concrete_domain_target(
                     graph,
-                    &["codec", "container", "mediacodec", "jni"],
+                    &["timeline", "player", "playback", "editor", "controller", "activity"],
+                    "timeline",
+                ),
+                rationale: "Keep seek, trim, undo/redo, and playback clock state inside a dedicated testable controller rather than UI callbacks.".to_owned(),
+            },
+            DomainIdeaItem {
+                title: "Hardware/software codec fallback matrix".to_owned(),
+                target_area: find_concrete_domain_target(
+                    graph,
+                    &["codec", "demux", "container", "mediacodec", "ffmpeg", "jni"],
                     "codecs",
                 ),
                 rationale: "Auto-fall back between hardware MediaCodec/JNI and software decoding when unsupported profiles or frames fail.".to_owned(),
             },
             DomainIdeaItem {
                 title: "Proxy media & background waveform peak cache".to_owned(),
-                target_area: find_subsystem_target(
+                target_area: find_concrete_domain_target(
                     graph,
-                    &["timeline", "audio", "track"],
+                    &["waveform", "proxy", "audio", "thumbnail", "cache", "track"],
                     "timeline",
                 ),
                 rationale: "Precompute low-res timeline proxy frames and audio peak thumbnails for smooth multi-track scrubbing.".to_owned(),
             },
             DomainIdeaItem {
-                title: "GPU transition & LUT preset graph".to_owned(),
-                target_area: find_subsystem_target(
+                title: "Export preset profiles & container validation".to_owned(),
+                target_area: find_concrete_domain_target(
                     graph,
-                    &["render", "gpu", "wgpu", "shader"],
-                    "render",
-                ),
-                rationale: "Expose reusable shader passes for cross-dissolves, color LUT grading, and frame export validation.".to_owned(),
-            },
-            DomainIdeaItem {
-                title: "Export preset profiles & bit-exact container audit".to_owned(),
-                target_area: find_subsystem_target(
-                    graph,
-                    &["export", "mux", "container"],
+                    &["export", "mux", "encoder", "render", "save"],
                     "export",
                 ),
-                rationale: "Add MP4/WebM export presets with pre-export track sync and bitrate sanity checks.".to_owned(),
+                rationale: "Add MP4/WebM export presets with pre-export track sync, resolution, and bitrate sanity checks.".to_owned(),
             },
         ],
         "ai-workbench" => vec![
@@ -251,8 +283,124 @@ fn build_domain_ideas(graph: &RepoGraph) -> Vec<DomainIdeaItem> {
     }
 }
 
-/// Builds an evidence-grounded improvement + domain idea report from `RepoGraph` and `SymbolIndex`.
+/// Classifies whether a prompt should put **New Feature Ideas** first (`Brainstorm`)
+/// or **Real Code Health** first (`Improve`).
+pub fn classify_advisor_mode(prompt: &str) -> AdvisorMode {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() {
+        return AdvisorMode::Improve;
+    }
+
+    let has_word = |hay: &str, needle: &str| -> bool {
+        let mut start = 0;
+        while let Some(pos) = hay[start..].find(needle) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !hay.as_bytes()[abs - 1].is_ascii_alphanumeric();
+            let after = abs + needle.len();
+            let after_ok = after >= hay.len() || !hay.as_bytes()[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + needle.len();
+        }
+        false
+    };
+
+    let has_health_intent = [
+        "audit",
+        "fix",
+        "fixes",
+        "bug",
+        "bugs",
+        "error",
+        "errors",
+        "review",
+        "improve",
+        "improvement",
+        "improvements",
+        "health",
+        "refactor",
+        "cleanup",
+        "clean up",
+        "sudhar",
+        "sudharo",
+        "sudharein",
+        "behtar",
+        "lint",
+        "issue",
+        "issues",
+        "broken",
+        "crash",
+        "warning",
+        "warnings",
+        "tighten",
+        "diagnose",
+        "scan",
+    ]
+    .iter()
+    .any(|kw| has_word(&lower, kw))
+        || ["सुधार", "बग", "गलती", "ऑडिट", "समीक्षा"]
+            .iter()
+            .any(|kw| trimmed.contains(kw));
+
+    let has_idea_intent = [
+        "new feature",
+        "new features",
+        "next feature",
+        "next features",
+        "feature idea",
+        "feature ideas",
+        "new idea",
+        "new ideas",
+        "project idea",
+        "project ideas",
+        "what can i add",
+        "what else can i add",
+        "what should i add",
+        "what could i add",
+        "what can we add",
+        "what to add",
+        "suggest feature",
+        "suggest features",
+        "suggest idea",
+        "suggest ideas",
+        "brainstorm",
+        "kya add kar",
+        "kya naya add",
+        "kya jodein",
+        "kya jodo",
+        "ideas do",
+        "idea do",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || ["नए फीचर", "नया फीचर", "आइडिया दो", "आइडिया", "क्या जोड़ें", "क्या ऐड कर"]
+            .iter()
+            .any(|p| trimmed.contains(p))
+        || has_word(&lower, "idea")
+        || has_word(&lower, "ideas");
+
+    if has_health_intent {
+        AdvisorMode::Improve
+    } else if has_idea_intent {
+        AdvisorMode::Brainstorm
+    } else {
+        AdvisorMode::Improve
+    }
+}
+
+/// Builds a high-signal improvement + domain idea report from `RepoGraph` and `SymbolIndex`.
+/// Suppresses low-confidence doc-comment and XML/resource noise by default.
 pub fn build_advisor_report(graph: &RepoGraph, index: &SymbolIndex) -> AdvisorReport {
+    build_advisor_report_for_prompt(graph, index, false)
+}
+
+pub fn build_advisor_report_for_prompt(
+    graph: &RepoGraph,
+    index: &SymbolIndex,
+    include_lint_audit: bool,
+) -> AdvisorReport {
     let mut fixes = Vec::new();
 
     if graph.total_files_scanned == 0 {
@@ -269,8 +417,13 @@ pub fn build_advisor_report(graph: &RepoGraph, index: &SymbolIndex) -> AdvisorRe
         };
     }
 
-    // 1. Concrete placeholder / TODO / unimplemented! markers with file & line
-    for marker in index.markers.iter().take(2) {
+    // 1. Real comment markers (`TODO`, `FIXME`, `XXX`, `todo!()`, `unimplemented!()`) on code files only
+    for marker in index
+        .markers
+        .iter()
+        .filter(|m| include_lint_audit || !is_xml_or_resource_path(&m.file_path))
+        .take(2)
+    {
         push_fix(
             &mut fixes,
             &marker.file_path,
@@ -285,8 +438,31 @@ pub fn build_advisor_report(graph: &RepoGraph, index: &SymbolIndex) -> AdvisorRe
         );
     }
 
-    // 2. Thin stub modules
-    for stub in index.thin_stubs.iter().take(2) {
+    // 2. Oversized code files (> 450 lines) worth splitting
+    for big in index
+        .oversized_files
+        .iter()
+        .filter(|b| !is_xml_or_resource_path(&b.file_path))
+        .take(2)
+    {
+        push_fix(
+            &mut fixes,
+            &big.file_path,
+            big.reason.clone(),
+            format!(
+                "Split {} into smaller focused modules to keep edits safer and easier to review.",
+                big.file_path
+            ),
+        );
+    }
+
+    // 3. Real code stubs (never XML drawables/manifests/resources)
+    for stub in index
+        .thin_stubs
+        .iter()
+        .filter(|s| !is_xml_or_resource_path(&s.file_path))
+        .take(2)
+    {
         push_fix(
             &mut fixes,
             &stub.file_path,
@@ -298,66 +474,49 @@ pub fn build_advisor_report(graph: &RepoGraph, index: &SymbolIndex) -> AdvisorRe
         );
     }
 
-    // 3. Modules missing tests
-    for gap in index.missing_tests.iter().take(2) {
+    // 4. Logic classes/modules missing tests (never XML/resource files)
+    for gap in index
+        .missing_tests
+        .iter()
+        .filter(|g| !is_xml_or_resource_path(&g.file_path))
+        .take(2)
+    {
         push_fix(
             &mut fixes,
             &gap.file_path,
             gap.reason.clone(),
             format!(
-                "Add unit tests covering the public functions/types in {}.",
+                "Add unit tests covering the core functions/classes in {}.",
                 gap.file_path
             ),
         );
     }
 
-    // 4. Oversized modules
-    for big in index.oversized_files.iter().take(1) {
-        push_fix(
-            &mut fixes,
-            &big.file_path,
-            big.reason.clone(),
-            format!(
-                "Split {} into smaller focused submodules to keep edits safer and easier to review.",
-                big.file_path
-            ),
-        );
-    }
-
-    // 5. Missing documentation comments
-    if let Some(doc_gap) = index.missing_docs.first() {
-        push_fix(
-            &mut fixes,
-            &doc_gap.file_path,
-            format!("{} — {}", doc_gap.file_path, doc_gap.reason),
-            format!(
-                "Document public APIs and invariants at the top of {}.",
-                doc_gap.file_path
-            ),
-        );
-    }
-
-    // 6. Missing README or test suite at repo level if we still have room
-    if fixes.len() < 4 && graph.readme_excerpt.is_none() {
-        let anchor = graph
-            .packages
-            .first()
-            .map(|p| p.manifest_path.clone())
-            .or_else(|| graph.entrypoints.first().cloned())
-            .unwrap_or_else(|| "project root".to_owned());
-        push_fix(
-            &mut fixes,
-            "README",
-            format!("No README excerpt found alongside {anchor}."),
-            "Add a concise README describing subsystem responsibilities, setup, and build/test commands.".to_owned(),
-        );
+    // 5. Doc-comment checks are suppressed unless the user explicitly asks for a lint/doc audit.
+    if include_lint_audit {
+        if let Some(doc_gap) = index
+            .missing_docs
+            .iter()
+            .find(|d| !is_xml_or_resource_path(&d.file_path))
+        {
+            push_fix(
+                &mut fixes,
+                &doc_gap.file_path,
+                format!("{} — {}", doc_gap.file_path, doc_gap.reason),
+                format!(
+                    "Document public APIs and invariants at the top of {}.",
+                    doc_gap.file_path
+                ),
+            );
+        }
     }
 
     if fixes.is_empty() {
         let sample = graph
             .entrypoints
-            .first()
-            .or_else(|| graph.scanned_files.first())
+            .iter()
+            .find(|p| !is_xml_or_resource_path(p))
+            .or_else(|| graph.scanned_files.iter().find(|p| !is_xml_or_resource_path(p)))
             .cloned()
             .unwrap_or_else(|| "workspace".to_owned());
         push_fix(
@@ -394,68 +553,95 @@ pub fn format_advisor_reply(
         report.domain.as_str()
     };
 
-    match locale {
-        ReplyLocale::HindiDevanagari => {
-            let lead = match mode {
-                AdvisorMode::Improve => format!(
-                    "इस `{domain_label}` प्रोजेक्ट की वास्तविक फ़ाइलों और सिंबल इंडेक्स के आधार पर सुधार और नए आइडिया:"
-                ),
-                AdvisorMode::Brainstorm => format!(
-                    "इस `{domain_label}` प्रोजेक्ट के लिए वास्तविक सुधार और डोमेन-आधारित नए फीचर आइडिया:"
-                ),
-            };
-            out.push(lead);
+    match (locale, mode) {
+        (ReplyLocale::HindiDevanagari, AdvisorMode::Brainstorm) => {
+            out.push(format!(
+                "इस `{domain_label}` प्रोजेक्ट के लिए नए फीचर आइडिया (प्राथमिक):"
+            ));
             out.push(String::new());
-            out.push("1. साक्ष्य-आधारित सुधार और फिक्स (Evidence-Based Fixes):".to_owned());
+            out.push("1. नए फीचर आइडिया (New Feature Ideas):".to_owned());
+            for idea in &report.domain_ideas {
+                out.push(format!("- {} (लक्ष्य: `{}`): {}", idea.title, idea.target_area, idea.rationale));
+            }
+            out.push(String::new());
+            out.push("2. कोड स्वास्थ्य नोट (Real Code Health — संक्षिप्त):".to_owned());
+            for item in report.evidence_fixes.iter().take(2) {
+                out.push(format!("- [{}] {}", item.area, item.evidence));
+            }
+        }
+        (ReplyLocale::HindiDevanagari, AdvisorMode::Improve) => {
+            out.push(format!(
+                "इस `{domain_label}` प्रोजेक्ट की वास्तविक फ़ाइलों और सिंबल इंडेक्स के आधार पर सुधार और नए आइडिया:"
+            ));
+            out.push(String::new());
+            out.push("1. वास्तविक कोड स्वास्थ्य (Real Code Health):".to_owned());
             for item in &report.evidence_fixes {
                 out.push(format!("- [{}] {} -> सुझाव: {}", item.area, item.evidence, item.recommendation));
             }
             out.push(String::new());
-            out.push("2. डोमेन-आधारित नए फीचर आइडिया (Domain-Aware Ideas):".to_owned());
+            out.push("2. आर्किटेक्चर और डोमेन आइडिया (Architecture & Domain Ideas):".to_owned());
             for idea in &report.domain_ideas {
-                out.push(format!("- {} (सबसिस्टम: {}): {}", idea.title, idea.target_area, idea.rationale));
+                out.push(format!("- {} (लक्ष्य: `{}`): {}", idea.title, idea.target_area, idea.rationale));
             }
         }
-        ReplyLocale::Hinglish => {
-            let lead = match mode {
-                AdvisorMode::Improve => format!(
-                    "Is `{domain_label}` project ke repo graph aur symbol scan ke base par improvements aur ideas:"
-                ),
-                AdvisorMode::Brainstorm => format!(
-                    "Is `{domain_label}` project ke liye real fixes aur domain-specific naye feature ideas:"
-                ),
-            };
-            out.push(lead);
+        (ReplyLocale::Hinglish, AdvisorMode::Brainstorm) => {
+            out.push(format!(
+                "Is `{domain_label}` project ke liye naye feature ideas (pehle ye add kar sakte ho):"
+            ));
             out.push(String::new());
-            out.push("1. Evidence-Based Fixes & Improvements:".to_owned());
+            out.push("1. New Feature Ideas:".to_owned());
+            for idea in &report.domain_ideas {
+                out.push(format!("- {} (target: `{}`): {}", idea.title, idea.target_area, idea.rationale));
+            }
+            out.push(String::new());
+            out.push("2. Real Code Health (Note):".to_owned());
+            for item in report.evidence_fixes.iter().take(2) {
+                out.push(format!("- [{}] {}", item.area, item.evidence));
+            }
+        }
+        (ReplyLocale::Hinglish, AdvisorMode::Improve) => {
+            out.push(format!(
+                "Is `{domain_label}` project ke repo graph aur symbol scan ke base par improvements aur ideas:"
+            ));
+            out.push(String::new());
+            out.push("1. Real Code Health:".to_owned());
             for item in &report.evidence_fixes {
                 out.push(format!("- [{}] {} -> Action: {}", item.area, item.evidence, item.recommendation));
             }
             out.push(String::new());
-            out.push("2. Domain-Aware Ideas:".to_owned());
+            out.push("2. Architecture & Domain Ideas:".to_owned());
             for idea in &report.domain_ideas {
-                out.push(format!("- {} (target: {}): {}", idea.title, idea.target_area, idea.rationale));
+                out.push(format!("- {} (target: `{}`): {}", idea.title, idea.target_area, idea.rationale));
             }
         }
-        ReplyLocale::English => {
-            let lead = match mode {
-                AdvisorMode::Improve => format!(
-                    "Here are grounded improvements and feature ideas for this `{domain_label}` project:"
-                ),
-                AdvisorMode::Brainstorm => format!(
-                    "Here are concrete gaps to tighten first and domain-aware ideas you can add to this `{domain_label}` project:"
-                ),
-            };
-            out.push(lead);
+        (ReplyLocale::English, AdvisorMode::Brainstorm) => {
+            out.push(format!(
+                "Here are domain-aware new feature ideas you can add to this `{domain_label}` project:"
+            ));
             out.push(String::new());
-            out.push("1. Evidence-Based Fixes & Improvements:".to_owned());
+            out.push("1. New Feature Ideas:".to_owned());
+            for idea in &report.domain_ideas {
+                out.push(format!("- {} (target: `{}`): {}", idea.title, idea.target_area, idea.rationale));
+            }
+            out.push(String::new());
+            out.push("2. Real Code Health (Note):".to_owned());
+            for item in report.evidence_fixes.iter().take(2) {
+                out.push(format!("- [{}] {}", item.area, item.evidence));
+            }
+        }
+        (ReplyLocale::English, AdvisorMode::Improve) => {
+            out.push(format!(
+                "Here are grounded improvements and feature ideas for this `{domain_label}` project:"
+            ));
+            out.push(String::new());
+            out.push("1. Real Code Health:".to_owned());
             for item in &report.evidence_fixes {
                 out.push(format!("- [{}] {} -> Fix: {}", item.area, item.evidence, item.recommendation));
             }
             out.push(String::new());
-            out.push("2. Domain-Aware Ideas:".to_owned());
+            out.push("2. Architecture & Domain Ideas:".to_owned());
             for idea in &report.domain_ideas {
-                out.push(format!("- {} (fits `{}`): {}", idea.title, idea.target_area, idea.rationale));
+                out.push(format!("- {} (target: `{}`): {}", idea.title, idea.target_area, idea.rationale));
             }
         }
     }
@@ -518,10 +704,17 @@ mod tests {
         let report = build_advisor_report(&graph, &index);
         let reply = format_advisor_reply(&report, ReplyLocale::English, AdvisorMode::Improve);
 
-        assert!(reply.contains("1. Evidence-Based Fixes & Improvements:"));
-        assert!(reply.contains("2. Domain-Aware Ideas:"));
+        assert!(reply.contains("1. Real Code Health:"));
+        assert!(reply.contains("2. Architecture & Domain Ideas:"));
         assert!(reply.contains("crates/codecs/src/demux_mp4.rs:2"));
         assert!(reply.contains("crates/timeline/src/track.rs:2"));
         assert!(reply.to_ascii_lowercase().contains("codec") || reply.to_ascii_lowercase().contains("proxy"));
+
+        let ideas_reply =
+            format_advisor_reply(&report, ReplyLocale::English, AdvisorMode::Brainstorm);
+        assert!(ideas_reply.find("1. New Feature Ideas:").unwrap() < ideas_reply.find("2. Real Code Health (Note):").unwrap());
+        assert_eq!(classify_advisor_mode("kya add kar sakta hoon"), AdvisorMode::Brainstorm);
+        assert_eq!(classify_advisor_mode("new features"), AdvisorMode::Brainstorm);
+        assert_eq!(classify_advisor_mode("audit and fix bugs"), AdvisorMode::Improve);
     }
 }

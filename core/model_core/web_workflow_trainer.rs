@@ -14,11 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const WEB_WORKFLOWS_PATH: &str = "local_paths/rom_cache/web_workflows.json";
 pub const TRAINING_CONFIG_PATH: &str = "local_paths/rom_cache/training_config.json";
 pub const MAX_WEB_WORKFLOWS: usize = 24;
-pub const MAX_STORE_BYTES: usize = 256 * 1024;
-pub const MAX_FETCH_BYTES: usize = 512 * 1024;
-pub const MAX_REPO_FILES: usize = 32;
-pub const MAX_REPO_FILE_BYTES: usize = 48 * 1024;
-pub const MAX_FILE_SNAPSHOTS: usize = 8;
+pub const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FETCH_BYTES: usize = 1024 * 1024;
+pub const MAX_REPO_FILES: usize = 64;
+pub const MAX_REPO_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_FILE_SNAPSHOTS: usize = 64;
+pub const MAX_FILE_TREE_PATHS: usize = 250;
 pub const MAX_SNAPSHOT_LINES: usize = 120;
 pub const MAX_SNAPSHOT_CHARS: usize = 3200;
 const MAX_SNAPSHOT_IMPORTS: usize = 10;
@@ -79,19 +80,27 @@ pub struct RepoFileSnapshot {
     pub xml_ids: Vec<String>,
     #[serde(default)]
     pub code_excerpt: String,
+    #[serde(default)]
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoWorkflowSummary {
+    #[serde(default)]
+    pub purpose: String,
     pub stack_languages: Vec<String>,
     pub workspace_modules: Vec<String>,
     pub entrypoints: Vec<String>,
     pub dependency_edges: Vec<String>,
     pub pipeline_stages: Vec<String>,
+    #[serde(default)]
+    pub execution_flow: Vec<String>,
     pub public_symbols: Vec<String>,
     pub markers: Vec<String>,
     pub files_analyzed: usize,
+    #[serde(default)]
+    pub file_tree: Vec<String>,
     #[serde(default)]
     pub file_snapshots: Vec<RepoFileSnapshot>,
 }
@@ -1224,6 +1233,7 @@ fn should_skip_repo_path(path: &str) -> bool {
         "node_modules",
         "dist",
         ".git",
+        ".github",
         "build",
         "out",
         ".next",
@@ -1309,13 +1319,13 @@ fn repo_file_priority(path: &str) -> Option<u8> {
         return Some(1);
     }
     const SOURCE_EXTS: &[&str] = &[
-        ".rs", ".kt", ".java", ".ts", ".tsx", ".js", ".py", ".c", ".cc", ".cpp", ".h", ".hpp",
-        ".go", ".xml",
+        ".rs", ".kt", ".kts", ".java", ".gradle", ".ts", ".tsx", ".js", ".py", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".go", ".xml", ".json",
     ];
     if SOURCE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
         return Some(2);
     }
-    if file_name.ends_with(".md") && !norm.contains('/') {
+    if file_name.ends_with(".md") {
         return Some(3);
     }
     None
@@ -1408,6 +1418,60 @@ pub fn select_github_tree_paths(
         .collect()
 }
 
+/// Parses GitHub `git/trees/<ref>?recursive=1` JSON and returns the full filtered list
+/// of non-binary, non-ignored file paths so nested folders are preserved even for unfetched files.
+pub fn select_github_full_file_tree(
+    tree_json: &str,
+    subpath: Option<&str>,
+    max_paths: usize,
+) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct GhTreeItem {
+        path: String,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct GhTreeResponse {
+        tree: Option<Vec<GhTreeItem>>,
+    }
+
+    let Ok(parsed) = serde_json::from_str::<GhTreeResponse>(tree_json) else {
+        return Vec::new();
+    };
+    let Some(items) = parsed.tree else {
+        return Vec::new();
+    };
+    let prefix = subpath
+        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for item in items {
+        if item.kind.as_deref() != Some("blob") {
+            continue;
+        }
+        let clean = item.path.replace('\\', "/").trim_start_matches('/').to_owned();
+        if let Some(ref p) = prefix {
+            let low = clean.to_ascii_lowercase();
+            if low != *p && !low.starts_with(&format!("{p}/")) {
+                continue;
+            }
+        }
+        if should_skip_repo_path(&clean) {
+            continue;
+        }
+        if !out.contains(&clean) {
+            out.push(clean);
+            if out.len() >= max_paths {
+                break;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn push_unique_capped(list: &mut Vec<String>, item: String, max_len: usize) {
     let trimmed = item.trim();
     if trimmed.is_empty() || list.len() >= max_len {
@@ -1436,6 +1500,13 @@ fn extract_ident_after(line: &str, keyword: &str) -> Option<String> {
 /// from one or more source code files (GitHub repo or pasted multi-file snippets).
 pub fn extract_repo_workflow_summary(
     files: &[RepoFileSnippet],
+) -> (RepoWorkflowSummary, Vec<String>, Vec<String>, Vec<String>) {
+    extract_repo_workflow_summary_with_tree(files, &[])
+}
+
+pub fn extract_repo_workflow_summary_with_tree(
+    files: &[RepoFileSnippet],
+    full_file_tree: &[String],
 ) -> (RepoWorkflowSummary, Vec<String>, Vec<String>, Vec<String>) {
     let mut lang_counts: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
@@ -1661,24 +1732,27 @@ pub fn extract_repo_workflow_summary(
         } else {
             3
         };
-        if snap_rank <= 2 || snapshot_candidates.is_empty() {
-            let code_excerpt =
-                bounded_line_excerpt(bounded, MAX_SNAPSHOT_LINES, MAX_SNAPSHOT_CHARS);
-            snapshot_candidates.push((
-                snap_rank,
-                RepoFileSnapshot {
-                    path: path.clone(),
-                    language: lang.to_owned(),
-                    imports: file_imports,
-                    key_symbols: file_symbols,
-                    xml_ids: file_xml_ids,
-                    code_excerpt,
-                },
-            ));
-        }
+        let code_excerpt =
+            bounded_line_excerpt(bounded, MAX_SNAPSHOT_LINES, MAX_SNAPSHOT_CHARS);
+        snapshot_candidates.push((
+            snap_rank,
+            RepoFileSnapshot {
+                path: path.clone(),
+                language: lang.to_owned(),
+                imports: file_imports,
+                key_symbols: file_symbols,
+                xml_ids: file_xml_ids,
+                code_excerpt,
+                content: bounded.to_owned(),
+            },
+        ));
     }
 
-    snapshot_candidates.sort_by_key(|(rank, snap)| (*rank, snap.path.len()));
+    snapshot_candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.path.len().cmp(&b.1.path.len()))
+            .then_with(|| a.1.path.cmp(&b.1.path))
+    });
     let file_snapshots: Vec<RepoFileSnapshot> = snapshot_candidates
         .into_iter()
         .take(MAX_FILE_SNAPSHOTS)
@@ -1706,46 +1780,187 @@ pub fn extract_repo_workflow_summary(
         .map(|(l, c)| format!("{l} ({c})"))
         .collect();
 
+    let (readme_purpose, readme_headings) = extract_readme_purpose_and_headings(files);
+    let purpose = if !readme_purpose.is_empty() {
+        readme_purpose
+    } else if !entrypoints.is_empty() || !modules.is_empty() {
+        let lead_stack = stack_languages
+            .first()
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("Source");
+        let focus = if !modules.is_empty() {
+            modules.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        } else {
+            entrypoints[0].clone()
+        };
+        format!("{lead_stack} project organized around {focus}.")
+    } else {
+        String::new()
+    };
+
+    let mut execution_flow = Vec::new();
+    if !entrypoints.is_empty() {
+        push_unique_capped(
+            &mut execution_flow,
+            format!("entry ({})", entrypoints[0]),
+            6,
+        );
+    }
+    for stage in &stages {
+        push_unique_capped(&mut execution_flow, stage.clone(), 6);
+    }
+    if execution_flow.len() < 3 && !edges.is_empty() {
+        for edge in edges.iter().take(3) {
+            let clean_edge = edge
+                .split(" (")
+                .next()
+                .unwrap_or(edge.as_str())
+                .trim()
+                .to_owned();
+            push_unique_capped(&mut execution_flow, clean_edge, 6);
+        }
+    }
+    if execution_flow.len() < 3 && !readme_headings.is_empty() {
+        for h in readme_headings.iter().take(4) {
+            push_unique_capped(&mut execution_flow, h.clone(), 6);
+        }
+    }
+
     let mut headings = Vec::new();
+    if !purpose.is_empty() {
+        headings.push(format!("Purpose: {purpose}"));
+    }
     if !stack_languages.is_empty() {
         headings.push(format!("Stack: {}", stack_languages.join(", ")));
     }
-    if !stages.is_empty() {
-        headings.push(format!("Pipeline: {}", stages.join(" -> ")));
+    if !execution_flow.is_empty() {
+        headings.push(format!("How it works: {}", execution_flow.join(" -> ")));
     }
     if !entrypoints.is_empty() {
         headings.push(format!("Entrypoints: {}", entrypoints.join(", ")));
     }
+    for h in readme_headings.iter().take(3) {
+        push_unique_capped(&mut headings, h.clone(), MAX_HEADINGS);
+    }
 
     let mut workflow_steps = Vec::new();
-    if !stages.is_empty() {
+    if !purpose.is_empty() {
+        workflow_steps.push(format!("Purpose: {purpose}"));
+    }
+    if !execution_flow.is_empty() {
+        workflow_steps.push(format!("How it works: {}", execution_flow.join(" -> ")));
+    } else if !stages.is_empty() {
         workflow_steps.push(format!("Pipeline: {}", stages.join(" -> ")));
     }
     if !modules.is_empty() {
         workflow_steps.push(format!("Modules: {}", modules.join(", ")));
     }
     if !edges.is_empty() {
-        workflow_steps.push(format!("Key links: {}", edges.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        workflow_steps.push(format!(
+            "Key links: {}",
+            edges.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        ));
     }
     if !symbols.is_empty() {
-        workflow_steps.push(format!("Symbols: {}", symbols.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+        workflow_steps.push(format!(
+            "Symbols: {}",
+            symbols.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
     if !markers.is_empty() {
-        workflow_steps.push(format!("Markers: {}", markers.iter().take(2).cloned().collect::<Vec<_>>().join("; ")));
+        workflow_steps.push(format!(
+            "Markers: {}",
+            markers.iter().take(2).cloned().collect::<Vec<_>>().join("; ")
+        ));
     }
 
+    let file_tree: Vec<String> = if full_file_tree.is_empty() {
+        files
+            .iter()
+            .take(MAX_REPO_FILES)
+            .map(|f| f.path.replace('\\', "/").trim_start_matches('/').to_owned())
+            .take(MAX_FILE_TREE_PATHS)
+            .collect()
+    } else {
+        full_file_tree
+            .iter()
+            .take(MAX_FILE_TREE_PATHS)
+            .cloned()
+            .collect()
+    };
+
     let summary = RepoWorkflowSummary {
+        purpose,
         stack_languages,
         workspace_modules: modules,
         entrypoints,
         dependency_edges: edges,
         pipeline_stages: stages,
+        execution_flow,
         public_symbols: symbols,
         markers,
         files_analyzed: files.len().min(MAX_REPO_FILES),
+        file_tree,
         file_snapshots,
     };
     (summary, headings, workflow_steps, api_terms)
+}
+
+fn extract_readme_purpose_and_headings(files: &[RepoFileSnippet]) -> (String, Vec<String>) {
+    let Some(readme) = files.iter().find(|f| {
+        let lower = f.path.replace('\\', "/").to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        matches!(base, "readme.md" | "readme.markdown" | "readme.txt")
+    }) else {
+        return (String::new(), Vec::new());
+    };
+
+    let mut purpose = String::new();
+    let mut headings = Vec::new();
+    for raw in bounded_utf8_prefix(&readme.content, MAX_REPO_FILE_BYTES).lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("![")
+            || line.starts_with("[![")
+            || line.starts_with("<img")
+            || line.starts_with("<p align")
+        {
+            continue;
+        }
+        if line.starts_with('#') {
+            let heading = line
+                .trim_start_matches('#')
+                .replace(['`', '*', '_', '~'], "")
+                .trim()
+                .to_owned();
+            if (3..=64).contains(&heading.len()) {
+                let lower = heading.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "table of contents" | "license" | "contributing" | "badges" | "sponsor" | "sponsors"
+                ) {
+                    push_unique_capped(&mut headings, heading, 6);
+                }
+            }
+            continue;
+        }
+        if purpose.is_empty()
+            && !line.starts_with("```")
+            && !line.starts_with('|')
+            && !line.starts_with("---")
+            && line.len() >= 24
+        {
+            let cleaned = strip_html_to_text(line)
+                .replace(['`', '*', '_', '~'], "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cleaned.len() >= 20 && !cleaned.to_ascii_lowercase().starts_with("license") {
+                purpose = truncate_chars(&cleaned, 160);
+            }
+        }
+    }
+    (purpose, headings)
 }
 
 fn bounded_utf8_prefix(text: &str, max_bytes: usize) -> &str {
@@ -1867,8 +2082,18 @@ fn build_repo_entry_from_snippets(
     snippets: &[RepoFileSnippet],
     source_mode: &str,
 ) -> WebWorkflowEntry {
+    build_repo_entry_from_snippets_with_tree(validated, title, snippets, source_mode, &[])
+}
+
+fn build_repo_entry_from_snippets_with_tree(
+    validated: &ValidatedUrl,
+    title: &str,
+    snippets: &[RepoFileSnippet],
+    source_mode: &str,
+    full_file_tree: &[String],
+) -> WebWorkflowEntry {
     let (repo_workflow, headings, workflow_steps, api_terms) =
-        extract_repo_workflow_summary(snippets);
+        extract_repo_workflow_summary_with_tree(snippets, full_file_tree);
     let mut parts = Vec::new();
     if !repo_workflow.stack_languages.is_empty() {
         parts.push(format!("Stack: {}", repo_workflow.stack_languages.join(", ")));
@@ -2028,6 +2253,7 @@ fn fetch_github_repo_workflow(
 
     let mut chosen_ref = None;
     let mut selected_paths = Vec::new();
+    let mut full_file_tree: Vec<String> = Vec::new();
     let mut last_err = (
         WebWorkflowStatus::Offline,
         "Offline / CORS blocked. Paste source file snippets below to build a RepoWorkflowSummary locally.".to_owned(),
@@ -2054,6 +2280,11 @@ fn fetch_github_repo_workflow(
                 let paths = select_github_tree_paths(&json, target.subpath.as_deref(), MAX_REPO_FILES);
                 if !paths.is_empty() {
                     chosen_ref = Some(ref_name);
+                    full_file_tree = select_github_full_file_tree(
+                        &json,
+                        target.subpath.as_deref(),
+                        MAX_FILE_TREE_PATHS,
+                    );
                     selected_paths = paths;
                     break;
                 }
@@ -2136,11 +2367,12 @@ fn fetch_github_repo_workflow(
         target.repo,
         fetched_snippets.len()
     );
-    Ok(Ok(build_repo_entry_from_snippets(
+    Ok(Ok(build_repo_entry_from_snippets_with_tree(
         validated,
         &title,
         &fetched_snippets,
         "github_repo",
+        &full_file_tree,
     )))
 }
 
@@ -2170,6 +2402,80 @@ pub fn build_topic_research_url(query: &str) -> Result<ValidatedUrl, String> {
     let encoded = percent_encode_query(&clean);
     let url = format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1");
     validate_https_public_url(&url)
+}
+
+pub fn build_wikipedia_summary_url(query: &str) -> Result<ValidatedUrl, String> {
+    let clean = truncate_chars(query.trim(), 120);
+    if clean.len() < 3 {
+        return Err("Enter a research topic (at least 3 characters).".to_owned());
+    }
+    let slug = clean.split_whitespace().collect::<Vec<_>>().join("_");
+    let encoded = percent_encode_query(&slug).replace('+', "%20");
+    let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}");
+    validate_https_public_url(&url)
+}
+
+fn distill_wikipedia_summary_to_entry(
+    query: &str,
+    summary_url: &ValidatedUrl,
+    json_raw: &str,
+) -> Option<WebWorkflowEntry> {
+    let val: serde_json::Value = serde_json::from_str(json_raw).ok()?;
+    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "disambiguation"
+        || kind == "https://mediawiki.org/wiki/HyperSwitch/errors/not_found"
+    {
+        return None;
+    }
+    let extract = val
+        .get("extract")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.len() >= 40)?;
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| query.trim());
+    let description = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let mut headings = Vec::new();
+    push_unique_capped(&mut headings, title.to_owned(), MAX_HEADINGS);
+    if !description.is_empty() {
+        push_unique_capped(&mut headings, description.to_owned(), MAX_HEADINGS);
+    }
+    let mut steps = Vec::new();
+    for part in extract.split(". ") {
+        let sentence = part.trim().trim_end_matches('.');
+        if sentence.len() >= 16 {
+            push_unique_capped(
+                &mut steps,
+                truncate_chars(sentence, 140),
+                MAX_WORKFLOW_STEPS,
+            );
+        }
+    }
+    let joined = format!("{title}\n{description}\n{extract}");
+    let api_terms = extract_api_terms(&joined);
+    Some(WebWorkflowEntry {
+        id: stable_entry_id(&format!("topic:{}", query.trim().to_ascii_lowercase())),
+        url: summary_url.normalized.clone(),
+        host: "en.wikipedia.org".to_owned(),
+        title: truncate_chars(title, MAX_TITLE_CHARS),
+        summary: truncate_chars(extract, MAX_SUMMARY_CHARS),
+        headings,
+        workflow_steps: steps,
+        api_terms,
+        source_mode: "topic_research".to_owned(),
+        repo_workflow: None,
+        topic_query: Some(truncate_chars(query.trim(), MAX_TOPIC_QUERY_CHARS)),
+        updated_at_epoch_ms: now_epoch_ms(),
+    })
 }
 
 fn distill_search_json_to_entry(
@@ -2240,8 +2546,447 @@ fn distill_search_json_to_entry(
     })
 }
 
+fn is_topic_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "how"
+            | "many"
+            | "much"
+            | "in"
+            | "the"
+            | "of"
+            | "for"
+            | "and"
+            | "or"
+            | "to"
+            | "a"
+            | "an"
+            | "on"
+            | "at"
+            | "by"
+            | "with"
+            | "from"
+            | "about"
+            | "into"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "should"
+            | "would"
+            | "will"
+            | "what"
+            | "which"
+            | "who"
+            | "whom"
+            | "where"
+            | "when"
+            | "why"
+            | "me"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "tell"
+            | "explain"
+            | "show"
+            | "list"
+            | "give"
+            | "need"
+            | "want"
+            | "all"
+            | "some"
+            | "any"
+            | "more"
+            | "most"
+            | "best"
+            | "good"
+            | "app"
+            | "apps"
+            | "software"
+            | "program"
+            | "tool"
+            | "tools"
+            | "system"
+            | "application"
+            | "applications"
+            | "feature"
+            | "features"
+            | "guide"
+            | "overview"
+            | "difference"
+            | "differences"
+            | "compare"
+            | "comparison"
+            | "vs"
+            | "versus"
+            | "tutorial"
+            | "learn"
+            | "basics"
+            | "basic"
+            | "intro"
+            | "introduction"
+            | "type"
+            | "types"
+            | "kind"
+            | "kinds"
+            | "way"
+            | "ways"
+            | "use"
+            | "using"
+            | "used"
+            | "work"
+            | "works"
+            | "working"
+            | "make"
+            | "makes"
+            | "kya"
+            | "h"
+            | "ha"
+            | "hai"
+            | "hain"
+            | "kaise"
+            | "kaun"
+            | "kitne"
+            | "kitna"
+            | "kitni"
+            | "kuch"
+            | "batao"
+            | "bataiye"
+            | "bare"
+            | "mein"
+            | "par"
+            | "pe"
+            | "se"
+            | "ke"
+            | "ki"
+            | "ka"
+            | "ko"
+            | "ya"
+            | "aur"
+            | "kyaa"
+            | "repo"
+            | "repository"
+            | "github"
+            | "code"
+            | "library"
+            | "sdk"
+            | "crate"
+            | "package"
+            | "source"
+            | "implementation"
+            | "example"
+            | "examples"
+            | "sample"
+            | "samples"
+            | "opensource"
+            | "open"
+            | "project"
+    )
+}
+
+fn contains_word(haystack_lower: &str, needle: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == needle)
+}
+
+/// Strips command prefixes/suffixes like `"go to github and research about"`,
+/// `"search github for"`, `"research about"`, and `"on github"` before running
+/// outbound search queries. Evaluate `is_explicit_repo_code_query` /
+/// `is_explicit_github_query` on the raw query first.
+pub fn strip_topic_command_prefixes(query: &str) -> String {
+    let mut clean = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return clean;
+    }
+
+    const LEADING_PREFIXES: &[&str] = &[
+        "please ",
+        "pls ",
+        "kindly ",
+        "go to github.com and research about ",
+        "go to github.com and research on ",
+        "go to github.com and research ",
+        "go to github.com and search for ",
+        "go to github.com and search about ",
+        "go to github.com and search ",
+        "go to github.com to research ",
+        "go to github.com for ",
+        "go to github and research about ",
+        "go to github and research on ",
+        "go to github and research ",
+        "go to github and search for ",
+        "go to github and search about ",
+        "go to github and search ",
+        "go to github and find ",
+        "go to github to research ",
+        "go to github for ",
+        "go to github about ",
+        "search on github for ",
+        "search on github about ",
+        "search on github ",
+        "search github for ",
+        "search github about ",
+        "search github ",
+        "research on github for ",
+        "research on github about ",
+        "research on github ",
+        "research github for ",
+        "research github about ",
+        "research github ",
+        "find on github for ",
+        "find on github ",
+        "find github repos for ",
+        "find github repo for ",
+        "look up on github ",
+        "on github, research about ",
+        "on github research about ",
+        "on github, search for ",
+        "on github search for ",
+        "on github ",
+        "research about ",
+        "research on ",
+        "research for ",
+        "research ",
+        "search about ",
+        "search for ",
+        "search ",
+        "look up ",
+    ];
+
+    const TRAILING_SUFFIXES: &[&str] = &[
+        " on github.com",
+        " from github.com",
+        " in github.com",
+        " via github.com",
+        " on github",
+        " from github",
+        " in github",
+        " via github",
+        " at github",
+    ];
+
+    for _ in 0..4 {
+        let before = clean.clone();
+        let lower = clean.to_ascii_lowercase();
+        for prefix in LEADING_PREFIXES {
+            if lower.starts_with(prefix) {
+                clean = clean[prefix.len()..].trim().to_owned();
+                break;
+            }
+        }
+        let lower_after = clean.to_ascii_lowercase();
+        for suffix in TRAILING_SUFFIXES {
+            if lower_after.ends_with(suffix) {
+                let end = clean.len().saturating_sub(suffix.len());
+                clean = clean[..end].trim().to_owned();
+                break;
+            }
+        }
+        clean = clean
+            .trim_matches(|c: char| matches!(c, ',' | ':' | ';' | '-' | ' '))
+            .to_owned();
+        if clean == before {
+            break;
+        }
+    }
+
+    let lower_final = clean.to_ascii_lowercase();
+    for lead in ["about ", "for ", "on "] {
+        if lower_final.starts_with(lead) {
+            clean = clean[lead.len()..].trim().to_owned();
+            break;
+        }
+    }
+
+    if clean.len() >= 2 {
+        clean
+    } else {
+        query.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Returns `true` when the raw query explicitly mentions GitHub.
+pub fn is_explicit_github_query(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    !lower.is_empty() && (lower.contains("github.com") || contains_word(&lower, "github"))
+}
+
+/// Returns `true` only when the query explicitly requests a repo, code, library,
+/// SDK, package, implementation, example, or contains a GitHub URL.
+pub fn is_explicit_repo_code_query(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("github.com")
+        || lower.contains("source code")
+        || lower.contains("open source")
+        || lower.contains("open-source")
+        || lower.contains("code example")
+        || lower.contains("code sample")
+        || lower.contains("api client")
+    {
+        return true;
+    }
+    const EXPLICIT_TERMS: &[&str] = &[
+        "github",
+        "repo",
+        "repos",
+        "repository",
+        "repositories",
+        "code",
+        "codebase",
+        "library",
+        "libraries",
+        "sdk",
+        "crate",
+        "crates",
+        "package",
+        "packages",
+        "implementation",
+        "binding",
+        "bindings",
+        "wrapper",
+        "module",
+        "plugin",
+    ];
+    EXPLICIT_TERMS.iter().any(|term| contains_word(&lower, term))
+}
+
+/// Returns `true` for conceptual or feature-list questions unless the user
+/// explicitly requested a repository, code, library, or GitHub source.
+pub fn is_conceptual_or_feature_query(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_explicit_repo_code_query(&lower) {
+        return false;
+    }
+    const CONCEPTUAL_PHRASES: &[&str] = &[
+        "kya h",
+        "kya hai",
+        "kya ha",
+        "kya hota",
+        "what is",
+        "what are",
+        "who is",
+        "how many",
+        "meaning of",
+        "definition of",
+    ];
+    if CONCEPTUAL_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const CONCEPTUAL_WORDS: &[&str] = &[
+        "feature",
+        "features",
+        "guide",
+        "overview",
+        "difference",
+        "differences",
+        "compare",
+        "comparison",
+        "vs",
+        "versus",
+        "explain",
+    ];
+    CONCEPTUAL_WORDS.iter().any(|w| contains_word(&lower, w))
+}
+
+/// Extracts unique lowercased meaningful query tokens after removing stopwords.
+pub fn extract_meaningful_topic_tokens(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in query.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 2 || is_topic_stopword(raw) {
+            continue;
+        }
+        if !out.iter().any(|t: &String| t == raw) {
+            out.push(raw.to_owned());
+        }
+    }
+    out
+}
+
+/// Checks whether candidate text has sufficient overlap with meaningful query tokens.
+pub fn score_topic_relevance(query: &str, candidate_text: &str) -> (usize, usize, bool) {
+    let tokens = extract_meaningful_topic_tokens(query);
+    if tokens.is_empty() {
+        return (0, 0, false);
+    }
+    let hay = candidate_text.to_ascii_lowercase();
+    let mut matched = 0usize;
+    for tok in &tokens {
+        if contains_word(&hay, tok) || (tok.len() >= 4 && hay.contains(tok.as_str())) {
+            matched += 1;
+        }
+    }
+    let total = tokens.len();
+    let required = if total == 1 {
+        1
+    } else {
+        ((total + 1) / 2).max(2)
+    };
+    let is_relevant = matched >= required && matched * 2 >= total;
+    (matched, total, is_relevant)
+}
+
+/// Returns a structured local feature breakdown for common conceptual/feature questions
+/// (e.g. video editing software/app features) instead of searching GitHub for unrelated repos.
+pub fn build_local_topic_feature_breakdown(query: &str) -> Option<String> {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_explicit_repo_code_query(&lower) {
+        return None;
+    }
+    let is_video_editing = contains_word(&lower, "video")
+        && (contains_word(&lower, "edit")
+            || contains_word(&lower, "editing")
+            || contains_word(&lower, "editor"));
+    let asks_features = lower.contains("how many")
+        || lower.contains("what are")
+        || contains_word(&lower, "feature")
+        || contains_word(&lower, "features")
+        || contains_word(&lower, "guide")
+        || contains_word(&lower, "overview")
+        || contains_word(&lower, "list")
+        || contains_word(&lower, "capabilities");
+    if is_video_editing && asks_features {
+        return Some(
+            [
+                "Typical video editing software/app includes ~10 core feature groups (not saved as a repo):",
+                "• Timeline & trimming: multi-track timeline, split, ripple delete, snapping, and slip/slide edits",
+                "• Codecs & containers: decoding/encoding MP4, MOV, MKV, H.264, H.265/HEVC, AV1, and ProRes",
+                "• Audio & waveform: waveform display, volume envelopes, fades, noise reduction, sync, and ducking",
+                "• Transitions & effects: crossfades, wipes, blurs, stabilization, speed ramps, and masking/chroma key",
+                "• Keyframes: time-based interpolation for position, scale, rotation, opacity, and effect parameters",
+                "• Color & LUTs: exposure, contrast, white balance, color wheels/curves, scopes, and 3D LUT support",
+                "• Titles, captions & graphics: animated text, lower thirds, subtitles/SRT import, and auto-captions",
+                "• Export & proxy rendering: low-res proxy workflows, hardware acceleration, presets, and batch queue",
+                "• Undo/redo & project safety: non-destructive edit history, autosave, and crash recovery",
+                "• Media management: bins/folders, metadata tags, favorites, and search/filtering",
+                "To index specific specs or architecture notes locally, paste them below.",
+            ]
+            .join("\n"),
+        );
+    }
+    None
+}
+
 /// Hard-gated explicit topic research command.
 /// Never runs when `training_internet_enabled` is `false` (returns `Err("Internet for training is OFF")`).
+/// Separates conceptual/feature queries from explicit GitHub repo/code searches and enforces
+/// relevance + quality gates before saving to Learned Workflows & Research.
 pub fn research_topic_online(
     guard: &PathGuard,
     root: &Path,
@@ -2251,104 +2996,252 @@ pub fn research_topic_online(
     if !load_training_internet_enabled(guard, root) {
         return Err("Internet for training is OFF".to_owned());
     }
-    let clean_query = truncate_chars(query.trim(), MAX_TOPIC_QUERY_CHARS);
-    let search_url = match build_topic_research_url(&clean_query) {
+    let raw_query = truncate_chars(query.trim(), MAX_TOPIC_QUERY_CHARS);
+    let allow_github_search =
+        is_explicit_github_query(&raw_query) || is_explicit_repo_code_query(&raw_query);
+    let search_query = truncate_chars(&strip_topic_command_prefixes(&raw_query), MAX_TOPIC_QUERY_CHARS);
+    let mut store = WebWorkflowStore::load_or_default(guard, root);
+
+    if is_conceptual_or_feature_query(&raw_query) {
+        if let Some(breakdown) = build_local_topic_feature_breakdown(&raw_query) {
+            return Ok(WebWorkflowActionReply {
+                status: WebWorkflowStatus::Idle,
+                message: breakdown,
+                entry: None,
+                entries: store.entries,
+                training_internet_enabled: true,
+            });
+        }
+    }
+
+    let search_url = match build_topic_research_url(&search_query) {
         Ok(v) => v,
         Err(msg) => {
             return Ok(WebWorkflowActionReply {
                 status: WebWorkflowStatus::Blocked,
                 message: msg,
                 entry: None,
-                entries: WebWorkflowStore::load_or_default(guard, root).entries,
+                entries: store.entries,
                 training_internet_enabled: true,
             });
         }
     };
 
-    let mut store = WebWorkflowStore::load_or_default(guard, root);
-    let mut last_status = WebWorkflowStatus::Offline;
+    let mut last_status = WebWorkflowStatus::CorsBlocked;
     let mut last_msg =
-        "Offline / CORS blocked. Paste search results or notes in the box below to index locally."
+        "CORS / preview network blocked. Paste notes below and click Index Research Notes Locally."
             .to_owned();
 
-    // Primary: structured JSON instant search; fallback: HTML search endpoint
-    let html_fallback_url = format!(
-        "https://html.duckduckgo.com/html/?q={}",
-        percent_encode_query(&clean_query)
-    );
-    let endpoints = [search_url.normalized.clone(), html_fallback_url];
+    // Primary (FIRST when user mentions `github` or explicitly requests a repo/code/library/implementation):
+    if allow_github_search {
+        let gh_search_url = format!(
+            "https://api.github.com/search/repositories?q={}&per_page=5&sort=stars&order=desc",
+            percent_encode_query(&search_query)
+        );
+        if validate_https_public_url(&gh_search_url).is_ok() {
+            if !load_training_internet_enabled(guard, root) {
+                return Err("Internet for training is OFF".to_owned());
+            }
+            match fetcher.fetch(&gh_search_url, MAX_FETCH_BYTES, FETCH_TIMEOUT_SECS) {
+                FetchOutcome::Text(body) | FetchOutcome::Html(body) => {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                            for item in items.iter().take(5) {
+                                if item.get("archived").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                    continue;
+                                }
+                                let Some(html_url) = item.get("html_url").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                if !html_url.starts_with("https://github.com/") {
+                                    continue;
+                                }
+                                let full_name = item
+                                    .get("full_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let desc = item
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let topics = item
+                                    .get("topics")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|t| t.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                    .unwrap_or_default();
+                                let lang = item
+                                    .get("language")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let candidate_text = format!(
+                                    "{} {desc} {topics} {lang}",
+                                    full_name.replace(['/', '_', '-'], " ")
+                                );
+                                let (_, _, is_relevant) =
+                                    score_topic_relevance(&search_query, &candidate_text);
+                                if !is_relevant {
+                                    continue;
+                                }
+                                let Ok(validated_repo) = validate_https_public_url(html_url) else {
+                                    continue;
+                                };
+                                let Some(target) = parse_github_repo_target(&validated_repo) else {
+                                    continue;
+                                };
+                                if let Ok(mut entry) = fetch_github_repo_workflow(
+                                    guard,
+                                    root,
+                                    &validated_repo,
+                                    &target,
+                                    fetcher,
+                                )? {
+                                    let files_count = entry
+                                        .repo_workflow
+                                        .as_ref()
+                                        .map(|rw| rw.files_analyzed)
+                                        .unwrap_or(0);
+                                    // Reject single-file noise entries.
+                                    if files_count >= 2 {
+                                        entry.topic_query = Some(search_query.clone());
+                                        entry.source_mode = "topic_research".to_owned();
+                                        store.upsert(entry.clone());
+                                        if let Err(err) = store.save(guard, root) {
+                                            return Ok(WebWorkflowActionReply {
+                                                status: WebWorkflowStatus::Blocked,
+                                                message: err,
+                                                entry: None,
+                                                entries: store.entries,
+                                                training_internet_enabled: true,
+                                            });
+                                        }
+                                        return Ok(WebWorkflowActionReply {
+                                            status: WebWorkflowStatus::Indexed,
+                                            message: format!(
+                                                "Indexed {files_count} source file(s) from {} for \"{search_query}\".",
+                                                entry.title
+                                            ),
+                                            entry: Some(entry),
+                                            entries: store.entries,
+                                            training_internet_enabled: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                FetchOutcome::RateLimited(m) => {
+                    last_status = WebWorkflowStatus::RateLimited;
+                    last_msg = m;
+                }
+                FetchOutcome::CorsBlocked(m) => {
+                    last_status = WebWorkflowStatus::CorsBlocked;
+                    last_msg = format!("CORS blocked (use paste box). {m}");
+                }
+                FetchOutcome::Offline(m) => {
+                    last_status = WebWorkflowStatus::Offline;
+                    last_msg = m;
+                }
+                FetchOutcome::Blocked(m) => {
+                    last_status = WebWorkflowStatus::Blocked;
+                    last_msg = m;
+                }
+            }
+        }
+    }
 
-    for (idx, ep) in endpoints.iter().enumerate() {
-        if !load_training_internet_enabled(guard, root) {
-            return Err("Internet for training is OFF".to_owned());
-        }
-        if validate_https_public_url(ep).is_err() {
-            continue;
-        }
-        match fetcher.fetch(ep, MAX_FETCH_BYTES, FETCH_TIMEOUT_SECS) {
-            FetchOutcome::Text(body) => {
-                let maybe_entry = if idx == 0 {
-                    distill_search_json_to_entry(&clean_query, &search_url, &body)
-                } else {
-                    let mut e = extract_workflow_entry(&search_url, &body, true, "topic_research");
-                    e.id = stable_entry_id(&format!("topic:{}", clean_query.to_ascii_lowercase()));
-                    e.host = "web-research".to_owned();
-                    e.title = truncate_chars(&clean_query, MAX_TITLE_CHARS);
-                    e.topic_query = Some(clean_query.clone());
-                    Some(e)
-                };
-                if let Some(entry) = maybe_entry {
-                    store.upsert(entry.clone());
-                    if let Err(err) = store.save(guard, root) {
+    // Fallback 1: bounded HTTPS Wikipedia REST summary (no browser CORS in desktop Rust)
+    if last_status != WebWorkflowStatus::RateLimited && last_status != WebWorkflowStatus::Blocked {
+        if let Ok(wiki_url) = build_wikipedia_summary_url(&search_query) {
+            if !load_training_internet_enabled(guard, root) {
+                return Err("Internet for training is OFF".to_owned());
+            }
+            if let FetchOutcome::Text(body) =
+                fetcher.fetch(&wiki_url.normalized, MAX_FETCH_BYTES, FETCH_TIMEOUT_SECS)
+            {
+                if let Some(entry) =
+                    distill_wikipedia_summary_to_entry(&search_query, &wiki_url, &body)
+                {
+                    let has_signal =
+                        entry.summary.trim().len() >= 40 || entry.workflow_steps.len() >= 2;
+                    let candidate_text = format!("{} {}", entry.title, entry.summary);
+                    let (_, _, is_relevant) =
+                        score_topic_relevance(&search_query, &candidate_text);
+                    if has_signal && is_relevant {
+                        store.upsert(entry.clone());
+                        if let Err(err) = store.save(guard, root) {
+                            return Ok(WebWorkflowActionReply {
+                                status: WebWorkflowStatus::Blocked,
+                                message: err,
+                                entry: None,
+                                entries: store.entries,
+                                training_internet_enabled: true,
+                            });
+                        }
                         return Ok(WebWorkflowActionReply {
-                            status: WebWorkflowStatus::Blocked,
-                            message: err,
-                            entry: None,
+                            status: WebWorkflowStatus::Indexed,
+                            message: format!(
+                                "Indexed Wikipedia summary workflow for \"{search_query}\"."
+                            ),
+                            entry: Some(entry),
                             entries: store.entries,
                             training_internet_enabled: true,
                         });
                     }
-                    return Ok(WebWorkflowActionReply {
-                        status: WebWorkflowStatus::Indexed,
-                        message: format!("Indexed research workflow for \"{clean_query}\"."),
-                        entry: Some(entry),
-                        entries: store.entries,
-                        training_internet_enabled: true,
-                    });
                 }
             }
-            FetchOutcome::Html(html) => {
-                let mut entry = extract_workflow_entry(&search_url, &html, true, "topic_research");
-                entry.id = stable_entry_id(&format!("topic:{}", clean_query.to_ascii_lowercase()));
-                entry.host = "web-research".to_owned();
-                entry.title = truncate_chars(&clean_query, MAX_TITLE_CHARS);
-                entry.topic_query = Some(clean_query.clone());
-                store.upsert(entry.clone());
-                if let Err(err) = store.save(guard, root) {
-                    return Ok(WebWorkflowActionReply {
-                        status: WebWorkflowStatus::Blocked,
-                        message: err,
-                        entry: None,
-                        entries: store.entries,
-                        training_internet_enabled: true,
-                    });
+        }
+    }
+
+    // Fallback 2: structured JSON instant search with strict relevance & quality gate
+    if last_status != WebWorkflowStatus::RateLimited
+        && last_status != WebWorkflowStatus::Blocked
+        && validate_https_public_url(&search_url.normalized).is_ok()
+    {
+        if !load_training_internet_enabled(guard, root) {
+            return Err("Internet for training is OFF".to_owned());
+        }
+        match fetcher.fetch(&search_url.normalized, MAX_FETCH_BYTES, FETCH_TIMEOUT_SECS) {
+            FetchOutcome::Text(body) => {
+                if let Some(entry) = distill_search_json_to_entry(&search_query, &search_url, &body)
+                {
+                    let has_signal =
+                        entry.summary.trim().len() >= 40 || entry.workflow_steps.len() >= 2;
+                    let candidate_text = format!("{} {}", entry.title, entry.summary);
+                    let (_, _, is_relevant) = score_topic_relevance(&search_query, &candidate_text);
+                    if has_signal && is_relevant {
+                        store.upsert(entry.clone());
+                        if let Err(err) = store.save(guard, root) {
+                            return Ok(WebWorkflowActionReply {
+                                status: WebWorkflowStatus::Blocked,
+                                message: err,
+                                entry: None,
+                                entries: store.entries,
+                                training_internet_enabled: true,
+                            });
+                        }
+                        return Ok(WebWorkflowActionReply {
+                            status: WebWorkflowStatus::Indexed,
+                            message: format!("Indexed research workflow for \"{search_query}\"."),
+                            entry: Some(entry),
+                            entries: store.entries,
+                            training_internet_enabled: true,
+                        });
+                    }
                 }
-                return Ok(WebWorkflowActionReply {
-                    status: WebWorkflowStatus::Indexed,
-                    message: format!("Indexed research workflow for \"{clean_query}\"."),
-                    entry: Some(entry),
-                    entries: store.entries,
-                    training_internet_enabled: true,
-                });
             }
             FetchOutcome::RateLimited(m) => {
                 last_status = WebWorkflowStatus::RateLimited;
                 last_msg = m;
-                break;
             }
             FetchOutcome::CorsBlocked(m) => {
                 last_status = WebWorkflowStatus::CorsBlocked;
-                last_msg = m;
+                last_msg = format!("CORS blocked (use paste box). {m}");
             }
             FetchOutcome::Offline(m) => {
                 last_status = WebWorkflowStatus::Offline;
@@ -2357,7 +3250,66 @@ pub fn research_topic_online(
             FetchOutcome::Blocked(m) => {
                 last_status = WebWorkflowStatus::Blocked;
                 last_msg = m;
-                break;
+            }
+            FetchOutcome::Html(_) => {}
+        }
+    }
+
+    // Fallback 3: native desktop HTTPS Bing search (no browser CORS; blocks localhost/private IPs & ads)
+    if last_status != WebWorkflowStatus::RateLimited && last_status != WebWorkflowStatus::Blocked {
+        if let Ok(bing_url) = build_bing_search_url(&search_query) {
+            if !load_training_internet_enabled(guard, root) {
+                return Err("Internet for training is OFF".to_owned());
+            }
+            match fetcher.fetch(&bing_url.normalized, MAX_FETCH_BYTES, FETCH_TIMEOUT_SECS) {
+                FetchOutcome::Html(html) | FetchOutcome::Text(html) => {
+                    if let Some(entry) =
+                        distill_bing_search_to_entry(&search_query, &bing_url, &html)
+                    {
+                        let has_signal =
+                            entry.summary.trim().len() >= 40 || entry.workflow_steps.len() >= 2;
+                        let candidate_text = format!("{} {}", entry.title, entry.summary);
+                        let (_, _, is_relevant) =
+                            score_topic_relevance(&search_query, &candidate_text);
+                        if has_signal && is_relevant {
+                            store.upsert(entry.clone());
+                            if let Err(err) = store.save(guard, root) {
+                                return Ok(WebWorkflowActionReply {
+                                    status: WebWorkflowStatus::Blocked,
+                                    message: err,
+                                    entry: None,
+                                    entries: store.entries,
+                                    training_internet_enabled: true,
+                                });
+                            }
+                            return Ok(WebWorkflowActionReply {
+                                status: WebWorkflowStatus::Indexed,
+                                message: format!(
+                                    "Indexed Bing search workflow for \"{search_query}\"."
+                                ),
+                                entry: Some(entry),
+                                entries: store.entries,
+                                training_internet_enabled: true,
+                            });
+                        }
+                    }
+                }
+                FetchOutcome::RateLimited(m) => {
+                    last_status = WebWorkflowStatus::RateLimited;
+                    last_msg = m;
+                }
+                FetchOutcome::Offline(m) => {
+                    last_status = WebWorkflowStatus::Offline;
+                    last_msg = m;
+                }
+                FetchOutcome::CorsBlocked(m) => {
+                    last_status = WebWorkflowStatus::CorsBlocked;
+                    last_msg = m;
+                }
+                FetchOutcome::Blocked(m) => {
+                    last_status = WebWorkflowStatus::Blocked;
+                    last_msg = m;
+                }
             }
         }
     }
@@ -2368,6 +3320,168 @@ pub fn research_topic_online(
         entry: None,
         entries: store.entries,
         training_internet_enabled: true,
+    })
+}
+
+/// Returns `true` when `raw` is a web domain/URL such as `bing.com`, `bigo.com`,
+/// `github.com`, or `https://www.bing.com/...` so domain extensions are never
+/// misidentified as source-code file extensions.
+pub fn is_search_or_doc_domain_token(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | ':'))
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("www.") {
+        return true;
+    }
+    let host = trimmed.split(['/', '?', '#']).next().unwrap_or(&trimmed);
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    matches!(
+        tld,
+        "com" | "org" | "net" | "io" | "dev" | "ai" | "app" | "co" | "edu" | "gov" | "info" | "me"
+    )
+}
+
+pub fn build_bing_search_url(query: &str) -> Result<ValidatedUrl, String> {
+    let clean = strip_topic_command_prefixes(query);
+    let bounded = truncate_chars(clean.trim(), MAX_TOPIC_QUERY_CHARS);
+    if bounded.len() < 2 {
+        return Err("Enter a research topic (at least 2 characters).".to_owned());
+    }
+    let encoded = percent_encode_query(&bounded);
+    let url = format!("https://www.bing.com/search?q={encoded}");
+    validate_https_public_url(&url)
+}
+
+/// Extracts clean organic Bing search results `(title, url, snippet)`, ignoring ads
+/// and navigation noise.
+pub fn extract_bing_search_results(html: &str) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = html[cursor..].find("<li class=\"b_algo\"") {
+        let start = cursor + rel_start;
+        let Some(rel_end) = html[start..].find("</li>") else {
+            break;
+        };
+        let block = &html[start..start + rel_end + 5];
+        cursor = start + rel_end + 5;
+
+        let block_lower = block.to_ascii_lowercase();
+        if block_lower.contains("b_ad") || block_lower.contains("bing.com/aclick") {
+            continue;
+        }
+
+        // Extract href + title inside <h2><a href="...">...</a></h2>
+        let Some(h2_pos) = block_lower.find("<h2") else {
+            continue;
+        };
+        let after_h2 = &block[h2_pos..];
+        let Some(a_pos) = after_h2.to_ascii_lowercase().find("<a ") else {
+            continue;
+        };
+        let a_slice = &after_h2[a_pos..];
+        let Some(href_pos) = a_slice.to_ascii_lowercase().find("href=\"") else {
+            continue;
+        };
+        let href_start = href_pos + 6;
+        let Some(href_end_rel) = a_slice[href_start..].find('"') else {
+            continue;
+        };
+        let url = a_slice[href_start..href_start + href_end_rel]
+            .replace("&amp;", "&")
+            .trim()
+            .to_owned();
+        if !url.starts_with("https://") || url.contains("bing.com/ck/") || url.contains("localhost") {
+            continue;
+        }
+
+        let Some(tag_close) = a_slice.find('>') else {
+            continue;
+        };
+        let Some(a_end) = a_slice[tag_close + 1..].to_ascii_lowercase().find("</a>") else {
+            continue;
+        };
+        let title = strip_html_to_text(&a_slice[tag_close + 1..tag_close + 1 + a_end])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if title.len() < 4 {
+            continue;
+        }
+
+        let snippet = if let Some(p_pos) = block_lower.find("<p") {
+            let p_slice = &block[p_pos..];
+            if let Some(p_open_end) = p_slice.find('>') {
+                let p_body = &p_slice[p_open_end + 1..];
+                let p_close = p_body.to_ascii_lowercase().find("</p>").unwrap_or(p_body.len());
+                strip_html_to_text(&p_body[..p_close])
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        results.push((
+            truncate_chars(&title, 120),
+            url,
+            truncate_chars(&snippet, 220),
+        ));
+        if results.len() >= MAX_SEARCH_RESULTS {
+            break;
+        }
+    }
+    results
+}
+
+fn distill_bing_search_to_entry(
+    query: &str,
+    bing_url: &ValidatedUrl,
+    html: &str,
+) -> Option<WebWorkflowEntry> {
+    let items = extract_bing_search_results(html);
+    if items.is_empty() {
+        return None;
+    }
+    let mut headings = Vec::new();
+    let mut steps = Vec::new();
+    let mut lines = Vec::new();
+    for (title, url, snippet) in items {
+        push_unique_capped(&mut headings, title.clone(), MAX_HEADINGS);
+        let line = if snippet.is_empty() {
+            format!("{title} ({url})")
+        } else {
+            format!("{title}: {snippet}")
+        };
+        push_unique_capped(&mut steps, truncate_chars(&line, 140), MAX_WORKFLOW_STEPS);
+        lines.push(line);
+    }
+    let joined = format!("{}\n{}", headings.join("\n"), lines.join("\n"));
+    let api_terms = extract_api_terms(&joined);
+    Some(WebWorkflowEntry {
+        id: stable_entry_id(&format!("topic:{}", query.trim().to_ascii_lowercase())),
+        url: bing_url.normalized.clone(),
+        host: "www.bing.com".to_owned(),
+        title: truncate_chars(query.trim(), MAX_TITLE_CHARS),
+        summary: truncate_chars(&lines.join(" · "), MAX_SUMMARY_CHARS),
+        headings,
+        workflow_steps: steps,
+        api_terms,
+        source_mode: "topic_research".to_owned(),
+        repo_workflow: None,
+        topic_query: Some(truncate_chars(query.trim(), MAX_TOPIC_QUERY_CHARS)),
+        updated_at_epoch_ms: now_epoch_ms(),
     })
 }
 
@@ -2633,9 +3747,33 @@ fn is_workflow_stopword(tok: &str) -> bool {
             | "repo"
             | "repository"
             | "code"
+            | "codes"
             | "workflow"
             | "summary"
             | "overview"
+            | "copy"
+            | "same"
+            | "create"
+            | "make"
+            | "generate"
+            | "mirror"
+            | "clone"
+            | "here"
+            | "folder"
+            | "folders"
+            | "file"
+            | "files"
+            | "github"
+            | "name"
+            | "named"
+            | "all"
+            | "full"
+            | "real"
+            | "exact"
+            | "like"
+            | "using"
+            | "inside"
+            | "workspace"
             | "kya"
             | "kaise"
             | "konsi"
@@ -3358,17 +4496,41 @@ pub fn format_matching_workflows_note(entries: &[&WebWorkflowEntry]) -> Option<S
     for entry in entries.iter().take(2) {
         let detail = if let Some(ref rw) = entry.repo_workflow {
             let mut bits = Vec::new();
-            if !rw.stack_languages.is_empty() {
-                bits.push(format!("stack: {}", rw.stack_languages.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+            if !rw.purpose.is_empty() {
+                bits.push(format!("Purpose: {}", truncate_chars(&rw.purpose, 120)));
             }
-            if !rw.pipeline_stages.is_empty() {
-                bits.push(format!("flow: {}", rw.pipeline_stages.join(" -> ")));
+            if !rw.entrypoints.is_empty() {
+                bits.push(format!("Entry: {}", rw.entrypoints[0]));
             }
-            if !rw.dependency_edges.is_empty() {
-                bits.push(format!("edges: {}", rw.dependency_edges.iter().take(2).cloned().collect::<Vec<_>>().join("; ")));
+            if !rw.workspace_modules.is_empty() {
+                bits.push(format!(
+                    "Modules: {}",
+                    rw.workspace_modules
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
-            if !rw.markers.is_empty() {
-                bits.push(format!("markers: {}", rw.markers.len()));
+            let flow = if !rw.execution_flow.is_empty() {
+                &rw.execution_flow
+            } else {
+                &rw.pipeline_stages
+            };
+            if !flow.is_empty() {
+                bits.push(format!("How it works: {}", flow.join(" -> ")));
+            }
+            if bits.is_empty() && !rw.stack_languages.is_empty() {
+                bits.push(format!(
+                    "stack: {}",
+                    rw.stack_languages
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             if bits.is_empty() {
                 truncate_chars(&entry.summary, 180)

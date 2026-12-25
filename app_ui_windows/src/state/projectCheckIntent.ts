@@ -1,3 +1,12 @@
+import {
+  classifyAdvisorMode,
+  extractCommentCodeMarker,
+  formatCodeContentsSummary,
+  inspectCodeContents,
+  isAndroidXmlOrResourcePath,
+  isHealthCheckedCodeFile,
+  isLocalizationOrLintAuditPrompt,
+} from '../../host/bridge';
 import type {
   AdvisorReport,
   CodeMarker,
@@ -490,6 +499,7 @@ function looksLikeEditPrompt(lower: string): boolean {
     'delete',
     'rename',
     'replace',
+    'split',
     'add',
   ].some((verb) => containsAsciiWord(lower, verb));
 }
@@ -855,11 +865,17 @@ export function isIdeaBrainstormPrompt(prompt: string): boolean {
       'ideas do',
       'idea do',
       'kya add kar',
+      'or kya add kar',
+      'aur kya add kar',
+      'isme or kya add',
+      'isme aur kya add',
       'kya naya add',
+      'kya naye improvements',
+      'naye improvements',
       'kya jodein',
       'kya jodo',
     ].some((p) => lower.includes(p)) ||
-    ['नए फीचर', 'आइडिया दो', 'क्या जोड़ें', 'क्या ऐड कर'].some((p) => trimmed.includes(p))
+    ['नए फीचर', 'नए सुधार', 'आइडिया दो', 'क्या जोड़ें', 'क्या ऐड कर'].some((p) => trimmed.includes(p))
   ) {
     return true;
   }
@@ -906,10 +922,13 @@ export function isImproveProjectPrompt(prompt: string): boolean {
       'kya sudhar',
       'kaise sudharein',
       'kaise behtar',
+      'code improve kaise',
+      'improve kaise karein',
+      'improve kaise kare',
       'project sudharo',
       'sudhar karein',
     ].some((p) => lower.includes(p)) ||
-    ['प्रोजेक्ट सुधार', 'कैसे सुधार', 'क्या सुधार'].some((p) => trimmed.includes(p))
+    ['प्रोजेक्ट सुधार', 'कोड सुधार', 'कैसे सुधार', 'क्या सुधार'].some((p) => trimmed.includes(p))
   ) {
     return true;
   }
@@ -987,6 +1006,8 @@ export function isCompileDiagnosticsPrompt(
     'issues nikalo',
     'issues dhoondo',
     'errors check karo',
+    'bugs check karo',
+    'bug check karo',
     'compile karo',
     'compile check karo',
     'diagnostics',
@@ -1981,6 +2002,20 @@ export function formatProjectCheckSummary(opts: {
   const issues = opts.issues ?? [];
   const passedCount = opts.passedCount ?? 0;
 
+  const codeBlock =
+    opts.filesMap && Object.keys(opts.filesMap).length > 0
+      ? formatCodeContentsSummary(
+          inspectCodeContents({
+            filesMap: opts.filesMap,
+            activeFilePath: activeClean,
+            prompt: opts.prompt,
+            maxFiles: 6,
+          }),
+          locale,
+        )
+      : '';
+  const codeSuffix = codeBlock ? `\n\n${codeBlock}` : '';
+
   if (locale === 'hindi') {
     const activeNote = activeClean ? ` खुली फ़ाइल: ${activeClean}।` : '';
     const checkNote =
@@ -1989,7 +2024,7 @@ export function formatProjectCheckSummary(opts: {
         : passedCount > 0
           ? ` ${passedCount} फ़ाइलों की जाँच सफल रही।`
           : ' सभी दृश्य फ़ाइलें व्यवस्थित दिख रही हैं।';
-    return `${purposeLead}${subsystemsNote}\nप्रोजेक्ट जाँच (${totalFiles} फ़ाइलें): मुख्य भाषाएँ: ${mainLangs}।${activeNote}${checkNote}\nअगला कदम: किसी फ़ाइल को पढ़ने, बदलने, कोड खोजने, या कंपाइल स्कैन चलाने के लिए कहें।`;
+    return `${purposeLead}${subsystemsNote}\nप्रोजेक्ट जाँच (${totalFiles} फ़ाइलें): मुख्य भाषाएँ: ${mainLangs}।${activeNote}${checkNote}\nअगला कदम: किसी फ़ाइल को पढ़ने, बदलने, कोड खोजने, या कंपाइल स्कैन चलाने के लिए कहें।${codeSuffix}`;
   }
 
   if (locale === 'hinglish') {
@@ -2000,7 +2035,7 @@ export function formatProjectCheckSummary(opts: {
         : passedCount > 0
           ? ` ${passedCount} file${passedCount === 1 ? '' : 's'} ke syntax checks pass hue.`
           : ' Scanned project files clean dikh rahi hain.';
-    return `${purposeLead}${subsystemsNote}\nProject check (${totalFiles} file${totalFiles === 1 ? '' : 's'}): Main languages: ${mainLangs}.${activeNote}${checkNote}\nNext: kisi file ko read ya edit karne, symbol search karne, ya compile scan chalane ko bolein.`;
+    return `${purposeLead}${subsystemsNote}\nProject check (${totalFiles} file${totalFiles === 1 ? '' : 's'}): Main languages: ${mainLangs}.${activeNote}${checkNote}\nNext: kisi file ko read ya edit karne, symbol search karne, ya compile scan chalane ko bolein.${codeSuffix}`;
   }
 
   const activeNote = activeClean ? ` Open file: ${activeClean}.` : '';
@@ -2010,7 +2045,7 @@ export function formatProjectCheckSummary(opts: {
       : passedCount > 0
         ? ` Checks passed for ${passedCount} file${passedCount === 1 ? '' : 's'}.`
         : ' Visible project files look ready to inspect or edit.';
-  return `${purposeLead}${subsystemsNote}\nProject check (${totalFiles} file${totalFiles === 1 ? '' : 's'}): Main languages: ${mainLangs}.${activeNote}${checkNote}\nNext: ask me to read or edit any file, search for symbols, or run a compile scan.`;
+  return `${purposeLead}${subsystemsNote}\nProject check (${totalFiles} file${totalFiles === 1 ? '' : 's'}): Main languages: ${mainLangs}.${activeNote}${checkNote}\nNext: ask me to read or edit any file, search for symbols, or run a compile scan.${codeSuffix}`;
 }
 
 export function buildWorkflowSummary(opts: {
@@ -2190,13 +2225,26 @@ export function buildWorkflowSummary(opts: {
     purpose.subsystems.length > 0 ? purpose.subsystems.join('; ') : 'modular workspace files';
   const flowText = flowSteps.join('; ');
 
+  const codeBlock =
+    Object.keys(filesMap).length > 0
+      ? formatCodeContentsSummary(
+          inspectCodeContents({
+            filesMap,
+            prompt: opts.prompt,
+            maxFiles: 6,
+          }),
+          locale,
+        )
+      : '';
+  const codeSuffix = codeBlock ? `\n\n${codeBlock}` : '';
+
   if (locale === 'hindi') {
-    return `${purposeLead}\n- मुख्य हिस्से: ${subsystemsText}\n- डेटा प्रवाह: ${purpose.dataFlow}\n- मुख्य फ़ोल्डर: ${dirsText}\n- भाषाएँ (${totalFiles} फ़ाइलें): ${langsText}\n- मैनिफ़ेस्ट: ${manifestsText}\n- एंट्रीपॉइंट: ${entryText}\n- बिल्ड/टेस्ट प्रवाह: ${flowText}\nअगला कदम: किसी मॉड्यूल को पढ़ने, बदलने या कंपाइल स्कैन चलाने को कहें।`;
+    return `${purposeLead}\n- मुख्य हिस्से: ${subsystemsText}\n- डेटा प्रवाह: ${purpose.dataFlow}\n- मुख्य फ़ोल्डर: ${dirsText}\n- भाषाएँ (${totalFiles} फ़ाइलें): ${langsText}\n- मैनिफ़ेस्ट: ${manifestsText}\n- एंट्रीपॉइंट: ${entryText}\n- बिल्ड/टेस्ट प्रवाह: ${flowText}\nअगला कदम: किसी मॉड्यूल को पढ़ने, बदलने या कंपाइल स्कैन चलाने को कहें।${codeSuffix}`;
   }
   if (locale === 'hinglish') {
-    return `${purposeLead}\n- Subsystems: ${subsystemsText}\n- Data flow: ${purpose.dataFlow}\n- Key folders: ${dirsText}\n- Languages (${totalFiles} files): ${langsText}\n- Manifests: ${manifestsText}\n- Entrypoints: ${entryText}\n- Build & test flow: ${flowText}\nNext: kisi subsystem/file ko read karne, edit karne, ya compile scan chalane ko bolein.`;
+    return `${purposeLead}\n- Subsystems: ${subsystemsText}\n- Data flow: ${purpose.dataFlow}\n- Key folders: ${dirsText}\n- Languages (${totalFiles} files): ${langsText}\n- Manifests: ${manifestsText}\n- Entrypoints: ${entryText}\n- Build & test flow: ${flowText}\nNext: kisi subsystem/file ko read karne, edit karne, ya compile scan chalane ko bolein.${codeSuffix}`;
   }
-  return `${purposeLead}\n- Subsystems: ${subsystemsText}\n- Data flow: ${purpose.dataFlow}\n- Key folders (${totalFiles} file${totalFiles === 1 ? '' : 's'}): ${dirsText}\n- Languages: ${langsText}\n- Manifests: ${manifestsText}\n- Entrypoints: ${entryText}\n- Build & test flow: ${flowText}\nNext: ask to inspect any subsystem, search a symbol, or run a compile scan.`;
+  return `${purposeLead}\n- Subsystems: ${subsystemsText}\n- Data flow: ${purpose.dataFlow}\n- Key folders (${totalFiles} file${totalFiles === 1 ? '' : 's'}): ${dirsText}\n- Languages: ${langsText}\n- Manifests: ${manifestsText}\n- Entrypoints: ${entryText}\n- Build & test flow: ${flowText}\nNext: ask to inspect any subsystem, search a symbol, or run a compile scan.${codeSuffix}`;
 }
 
 function parentDir(relPath: string): string {
@@ -2579,26 +2627,22 @@ export function scanInMemoryProjectFiles(files: Record<string, string>): Project
     }
 
     if (ext !== 'md' && ext !== 'txt') {
-      const todoRe = /\b(TODO|FIXME|XXX|UNIMPLEMENTED)\b[:\s-]*(.*)$/;
       for (let i = 0; i < lines.length; i++) {
-        const lineText = lines[i];
-        if (lineText.includes('todo!(') || lineText.includes('unimplemented!(')) {
+        const marker = extractCommentCodeMarker(lines[i], relPath);
+        if (!marker) continue;
+        if (marker.kind === 'todo!' || marker.kind === 'unimplemented!') {
           pushDiag({
             category: 'unresolved',
             filePath: relPath,
             line: i + 1,
-            reason: 'Unimplemented Rust placeholder macro found.',
+            reason: 'Unimplemented placeholder macro found.',
           });
-          continue;
-        }
-        const cap = todoRe.exec(lineText);
-        if (cap) {
-          const detail = cap[2].trim();
+        } else {
           pushDiag({
             category: 'unresolved',
             filePath: relPath,
             line: i + 1,
-            reason: detail ? `Unresolved ${cap[1]}: ${detail.slice(0, 80)}` : `Unresolved ${cap[1]} marker.`,
+            reason: `Unresolved ${marker.kind}: ${marker.excerpt.slice(0, 80)}`,
           });
         }
       }
@@ -3321,7 +3365,13 @@ export function buildBasicOrProjectChatReply(opts: {
     });
     const index = opts.filesMap ? buildSymbolIndexFromFiles(opts.filesMap) : undefined;
     return {
-      reply: formatDeepExplainReply({ prompt: trimmed, graph, index }),
+      reply: formatDeepExplainReply({
+        prompt: trimmed,
+        graph,
+        index,
+        filesMap: opts.filesMap,
+        activeFilePath: opts.activeFilePath,
+      }),
       affectedFiles: opts.filePaths.slice(0, 12),
     };
   }
@@ -3333,8 +3383,8 @@ export function buildBasicOrProjectChatReply(opts: {
       filesMap: opts.filesMap,
     });
     const index = buildSymbolIndexFromFiles(opts.filesMap ?? {});
-    const report = buildImprovementAdvisorReport({ graph, index });
-    const mode = isIdeaBrainstormPrompt(trimmed) ? 'brainstorm' : 'improve';
+    const report = buildImprovementAdvisorReport({ graph, index, prompt: trimmed });
+    const mode = classifyAdvisorMode(trimmed);
     return {
       reply: formatAdvisorReply({ prompt: trimmed, report, mode }),
       affectedFiles: opts.filePaths.slice(0, 12),
@@ -3402,11 +3452,47 @@ export function buildBasicOrProjectChatReply(opts: {
     };
   }
 
+  if (
+    opts.filesMap &&
+    Object.keys(opts.filesMap).length > 0 &&
+    /\b(inside|how does|how it works|xml|kotlin|rust|java|function|class|symbol|layout|activity|logic|contents?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    const codeReport = inspectCodeContents({
+      filesMap: opts.filesMap,
+      activeFilePath: opts.activeFilePath,
+      prompt: trimmed,
+      maxFiles: 6,
+    });
+    const codeSummary = formatCodeContentsSummary(codeReport, locale);
+    if (codeSummary) {
+      return {
+        reply: codeSummary,
+        affectedFiles: codeReport.excerpts.map((e) => e.path).slice(0, 8),
+      };
+    }
+  }
+
   if (activeShort) {
     const roleNote = opts.activeFileRole ? ` (${opts.activeFileRole})` : '';
+    const activeCodeBlock =
+      opts.filesMap && opts.activeFilePath && opts.filesMap[opts.activeFilePath]
+        ? formatCodeContentsSummary(
+            inspectCodeContents({
+              filesMap: { [opts.activeFilePath]: opts.filesMap[opts.activeFilePath] },
+              activeFilePath: opts.activeFilePath,
+              prompt: trimmed,
+              maxFiles: 1,
+            }),
+            locale,
+          )
+        : '';
     return {
-      reply: `${activeShort}${roleNote} is open. Tell me what you want to explain, check, or change in this file.`,
-      affectedFiles: [],
+      reply: activeCodeBlock
+        ? `${activeShort}${roleNote} is open. Tell me what you want to explain, check, or change in this file.\n\n${activeCodeBlock}`
+        : `${activeShort}${roleNote} is open. Tell me what you want to explain, check, or change in this file.`,
+      affectedFiles: activeCodeBlock && opts.activeFilePath ? [opts.activeFilePath] : [],
     };
   }
   return {
@@ -3695,8 +3781,7 @@ export function buildSymbolIndexFromFiles(filesMap: Record<string, string>): Sym
   const missingTests: ModuleGap[] = [];
   const missingDocs: ModuleGap[] = [];
 
-  const isSource = (p: string) =>
-    /\.(rs|ts|tsx|js|jsx|mts|cts|mjs|cjs|kt|kts|java|py|go|c|cc|cpp|cxx|h|hpp)$/i.test(p);
+  const isCodeFile = (p: string) => isHealthCheckedCodeFile(p);
   const isTestFile = (p: string) => {
     const base = p.split('/').at(-1) ?? p;
     return (
@@ -3731,7 +3816,8 @@ export function buildSymbolIndexFromFiles(filesMap: Record<string, string>): Sym
   for (const [rawPath, body] of entries) {
     const rel = rawPath.replaceAll('\\', '/');
     const relLower = rel.toLowerCase();
-    if (!isSource(relLower)) continue;
+    // Strictly skip XML manifests, layouts, values/strings, drawables, and non-code files.
+    if (!isCodeFile(relLower)) continue;
 
     const lines = body.replace(/\r\n/g, '\n').split('\n');
     let codeLines = 0;
@@ -3751,7 +3837,8 @@ export function buildSymbolIndexFromFiles(filesMap: Record<string, string>): Sym
         trimmed.includes('#[cfg(test)]') ||
         trimmed.includes('mod tests') ||
         trimmed.includes('describe(') ||
-        trimmed.includes('test(')
+        trimmed.includes('test(') ||
+        trimmed.includes('@Test')
       ) {
         hasInlineTests = true;
       }
@@ -3789,7 +3876,7 @@ export function buildSymbolIndexFromFiles(filesMap: Record<string, string>): Sym
               declarations.push({ filePath: rel, line: idx + 1, kind: m[1], name: m[2] });
             }
           }
-        } else if (/\.(kt|kts|java|py|go|c|cc|cpp|cxx|h|hpp)$/i.test(relLower)) {
+        } else if (/\.(kt|java|py|go|c|cc|cpp|cxx)$/i.test(relLower)) {
           m = /^(?:public\s+|internal\s+|open\s+|data\s+|sealed\s+|async\s+)?(fun|def|func|class|interface|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
             trimmed,
           );
@@ -3803,28 +3890,16 @@ export function buildSymbolIndexFromFiles(filesMap: Record<string, string>): Sym
         }
       }
 
-      if (trimmed.includes('unimplemented!(') || trimmed.includes('todo!(')) {
+      const commentMarker = extractCommentCodeMarker(line, relLower);
+      if (commentMarker) {
         markerCount++;
         if (markers.length < 150) {
           markers.push({
             filePath: rel,
             line: idx + 1,
-            kind: trimmed.includes('unimplemented!(') ? 'unimplemented!' : 'todo!',
-            excerpt: trimmed.slice(0, 100),
+            kind: commentMarker.kind,
+            excerpt: commentMarker.excerpt,
           });
-        }
-      } else {
-        const todoMatch = /\b(FIXME|TODO|XXX)\b/.exec(trimmed.toUpperCase());
-        if (todoMatch) {
-          markerCount++;
-          if (markers.length < 150) {
-            markers.push({
-              filePath: rel,
-              line: idx + 1,
-              kind: todoMatch[1],
-              excerpt: trimmed.slice(0, 100),
-            });
-          }
         }
       }
     }
@@ -3892,14 +3967,30 @@ function findSubsystemTargetTs(graph: RepoGraph, keywords: string[], fallback: s
   return graph.packages[0]?.name || graph.subsystems[0]?.name || fallback;
 }
 
+function findConcreteDomainTargetTs(graph: RepoGraph, keywords: string[], fallback: string): string {
+  for (const path of graph.scannedFiles) {
+    const lower = path.toLowerCase();
+    if (isAndroidXmlOrResourcePath(lower)) continue;
+    if (keywords.some((k) => lower.includes(k))) return path;
+  }
+  for (const ep of graph.entrypoints) {
+    const lower = ep.toLowerCase();
+    if (isAndroidXmlOrResourcePath(lower)) continue;
+    if (keywords.some((k) => lower.includes(k))) return ep;
+  }
+  return findSubsystemTargetTs(graph, keywords, fallback);
+}
+
 export function buildImprovementAdvisorReport(opts: {
   graph: RepoGraph;
   index: SymbolIndex;
+  prompt?: string;
 }): AdvisorReport {
-  const { graph, index } = opts;
+  const { graph, index, prompt } = opts;
+  const includeLintAudit = isLocalizationOrLintAuditPrompt(prompt ?? '');
   const fixes: AdvisorReport['evidenceFixes'] = [];
   const pushFix = (area: string, evidence: string, recommendation: string) => {
-    if (fixes.length >= 6 || fixes.some((f) => f.evidence === evidence)) return;
+    if (fixes.length >= 5 || fixes.some((f) => f.evidence === evidence)) return;
     fixes.push({ area, evidence, recommendation });
   };
 
@@ -3910,48 +4001,50 @@ export function buildImprovementAdvisorReport(opts: {
       'Open a project folder from the Explorer or create starter files so real code gaps can be indexed.',
     );
   } else {
-    for (const marker of index.markers.slice(0, 2)) {
+    // 1. Real comment markers (`TODO`, `FIXME`, `XXX`, `todo!()`, `unimplemented!()`) on code files only
+    for (const marker of index.markers.filter((m) => includeLintAudit || !isAndroidXmlOrResourcePath(m.filePath)).slice(0, 2)) {
       pushFix(
         marker.filePath,
         `${marker.kind} marker at ${marker.filePath}:${marker.line} (\`${marker.excerpt}\`)`,
         `Resolve or implement the ${marker.kind} placeholder in ${marker.filePath} (line ${marker.line}).`,
       );
     }
-    for (const stub of index.thinStubs.slice(0, 2)) {
+    // 2. Oversized code files (> 450 lines) worth splitting
+    for (const big of index.oversizedFiles.filter((b) => !isAndroidXmlOrResourcePath(b.filePath)).slice(0, 2)) {
+      pushFix(
+        big.filePath,
+        big.reason,
+        `Split ${big.filePath} into smaller focused modules to keep edits safer and easier to review.`,
+      );
+    }
+    // 3. Real code stubs (never XML drawables/manifests/resources)
+    for (const stub of index.thinStubs.filter((s) => !isAndroidXmlOrResourcePath(s.filePath)).slice(0, 2)) {
       pushFix(
         stub.filePath,
         stub.reason,
         `Flesh out ${stub.filePath} with full implementation logic and error handling, or remove unused boilerplate.`,
       );
     }
-    for (const gap of index.missingTests.slice(0, 2)) {
-      pushFix(gap.filePath, gap.reason, `Add unit tests covering the public functions/types in ${gap.filePath}.`);
+    // 4. Logic classes/modules missing tests (never XML/resource files)
+    for (const gap of index.missingTests.filter((g) => !isAndroidXmlOrResourcePath(g.filePath)).slice(0, 2)) {
+      pushFix(gap.filePath, gap.reason, `Add unit tests covering the core functions/classes in ${gap.filePath}.`);
     }
-    for (const big of index.oversizedFiles.slice(0, 1)) {
-      pushFix(
-        big.filePath,
-        big.reason,
-        `Split ${big.filePath} into smaller focused submodules to keep edits safer and easier to review.`,
-      );
-    }
-    if (index.missingDocs[0]) {
-      const d = index.missingDocs[0];
-      pushFix(
-        d.filePath,
-        `${d.filePath} — ${d.reason}`,
-        `Document public APIs and invariants at the top of ${d.filePath}.`,
-      );
-    }
-    if (fixes.length < 4 && !graph.readmeExcerpt) {
-      const anchor = graph.packages[0]?.manifestPath || graph.entrypoints[0] || 'project root';
-      pushFix(
-        'README',
-        `No README excerpt found alongside ${anchor}.`,
-        'Add a concise README describing subsystem responsibilities, setup, and build/test commands.',
-      );
+    // 5. Doc-comment checks stay suppressed unless the user explicitly asks for a lint/doc audit.
+    if (includeLintAudit) {
+      const d = index.missingDocs.find((item) => !isAndroidXmlOrResourcePath(item.filePath));
+      if (d) {
+        pushFix(
+          d.filePath,
+          `${d.filePath} — ${d.reason}`,
+          `Document public APIs and invariants at the top of ${d.filePath}.`,
+        );
+      }
     }
     if (fixes.length === 0) {
-      const sample = graph.entrypoints[0] || graph.scannedFiles[0] || 'workspace';
+      const sample =
+        graph.entrypoints.find((p) => !isAndroidXmlOrResourcePath(p)) ||
+        graph.scannedFiles.find((p) => !isAndroidXmlOrResourcePath(p)) ||
+        'workspace';
       pushFix(
         sample,
         `${graph.totalFilesScanned} file(s) and ${index.declarations.length} symbol declaration(s) scanned cleanly with zero TODO/stub markers.`,
@@ -3965,24 +4058,24 @@ export function buildImprovementAdvisorReport(opts: {
     case 'video-editor':
       domainIdeas = [
         {
+          title: 'Timeline & playback controller separation',
+          targetArea: findConcreteDomainTargetTs(graph, ['timeline', 'player', 'playback', 'editor', 'controller', 'activity'], 'timeline'),
+          rationale: 'Keep seek, trim, undo/redo, and playback clock state inside a dedicated testable controller rather than UI callbacks.',
+        },
+        {
           title: 'Hardware/software codec fallback matrix',
-          targetArea: findSubsystemTargetTs(graph, ['codec', 'container', 'mediacodec', 'jni'], 'codecs'),
+          targetArea: findConcreteDomainTargetTs(graph, ['codec', 'demux', 'container', 'mediacodec', 'ffmpeg', 'jni'], 'codecs'),
           rationale: 'Auto-fall back between hardware MediaCodec/JNI and software decoding when unsupported profiles or frames fail.',
         },
         {
           title: 'Proxy media & background waveform peak cache',
-          targetArea: findSubsystemTargetTs(graph, ['timeline', 'audio', 'track'], 'timeline'),
+          targetArea: findConcreteDomainTargetTs(graph, ['waveform', 'proxy', 'audio', 'thumbnail', 'cache', 'track'], 'timeline'),
           rationale: 'Precompute low-res timeline proxy frames and audio peak thumbnails for smooth multi-track scrubbing.',
         },
         {
-          title: 'GPU transition & LUT preset graph',
-          targetArea: findSubsystemTargetTs(graph, ['render', 'gpu', 'wgpu', 'shader'], 'render'),
-          rationale: 'Expose reusable shader passes for cross-dissolves, color LUT grading, and frame export validation.',
-        },
-        {
-          title: 'Export preset profiles & bit-exact container audit',
-          targetArea: findSubsystemTargetTs(graph, ['export', 'mux', 'container'], 'export'),
-          rationale: 'Add MP4/WebM export presets with pre-export track sync and bitrate sanity checks.',
+          title: 'Export preset profiles & container validation',
+          targetArea: findConcreteDomainTargetTs(graph, ['export', 'mux', 'encoder', 'render', 'save'], 'export'),
+          rationale: 'Add MP4/WebM export presets with pre-export track sync, resolution, and bitrate sanity checks.',
         },
       ];
       break;
@@ -4068,6 +4161,8 @@ export function formatDeepExplainReply(opts: {
   prompt: string;
   graph: RepoGraph;
   index?: SymbolIndex;
+  filesMap?: Record<string, string>;
+  activeFilePath?: string | null;
 }): string {
   const locale = detectReplyLocale(opts.prompt);
   const { graph, index } = opts;
@@ -4107,14 +4202,27 @@ export function formatDeepExplainReply(opts: {
           : ''
       }`
     : 'symbol index unavailable';
+  const codeBlock =
+    opts.filesMap && Object.keys(opts.filesMap).length > 0
+      ? formatCodeContentsSummary(
+          inspectCodeContents({
+            filesMap: opts.filesMap,
+            activeFilePath: opts.activeFilePath,
+            prompt: opts.prompt,
+            maxFiles: 6,
+          }),
+          locale,
+        )
+      : '';
+  const codeSuffix = codeBlock ? `\n\n${codeBlock}` : '';
 
   if (locale === 'hindi') {
-    return `प्रोजेक्ट आर्किटेक्चर सारांश (${graph.workspaceName}, ${graph.totalFilesScanned} फ़ाइलें):\n- उद्देश्य और डोमेन: ${graph.purpose.primaryDomain} (${graph.purpose.summaryLine})\n- पैकेज/क्रेट्स: ${pkgs}\n- मुख्य सबसिस्टम: ${subs}\n- एंट्रीपॉइंट: ${entries}\n- क्रॉस-मॉड्यूल लिंक: ${edges}\n- सिंबल और कोड स्वास्थ्य: ${symLine}\n- डेटा प्रवाह: ${graph.purpose.dataFlow}`;
+    return `प्रोजेक्ट आर्किटेक्चर सारांश (${graph.workspaceName}, ${graph.totalFilesScanned} फ़ाइलें):\n- उद्देश्य और डोमेन: ${graph.purpose.primaryDomain} (${graph.purpose.summaryLine})\n- पैकेज/क्रेट्स: ${pkgs}\n- मुख्य सबसिस्टम: ${subs}\n- एंट्रीपॉइंट: ${entries}\n- क्रॉस-मॉड्यूल लिंक: ${edges}\n- सिंबल और कोड स्वास्थ्य: ${symLine}\n- डेटा प्रवाह: ${graph.purpose.dataFlow}${codeSuffix}`;
   }
   if (locale === 'hinglish') {
-    return `Repo architecture breakdown (${graph.workspaceName}, ${graph.totalFilesScanned} files):\n- Domain & purpose: ${graph.purpose.primaryDomain} — ${graph.purpose.summaryLine}\n- Packages/crates: ${pkgs}\n- Subsystems: ${subs}\n- Entrypoints: ${entries}\n- Cross-module edges: ${edges}\n- Symbol & health index: ${symLine}\n- Data flow: ${graph.purpose.dataFlow}`;
+    return `Repo architecture breakdown (${graph.workspaceName}, ${graph.totalFilesScanned} files):\n- Domain & purpose: ${graph.purpose.primaryDomain} — ${graph.purpose.summaryLine}\n- Packages/crates: ${pkgs}\n- Subsystems: ${subs}\n- Entrypoints: ${entries}\n- Cross-module edges: ${edges}\n- Symbol & health index: ${symLine}\n- Data flow: ${graph.purpose.dataFlow}${codeSuffix}`;
   }
-  return `Architecture & Repo Graph (${graph.workspaceName}, ${graph.totalFilesScanned} file${graph.totalFilesScanned === 1 ? '' : 's'}):\n- Domain & purpose: ${graph.purpose.primaryDomain} — ${graph.purpose.summaryLine}\n- Packages/crates: ${pkgs}\n- Subsystems: ${subs}\n- Entrypoints: ${entries}\n- Cross-module dependencies: ${edges}\n- Symbol & health index: ${symLine}\n- Data flow: ${graph.purpose.dataFlow}`;
+  return `Architecture & Repo Graph (${graph.workspaceName}, ${graph.totalFilesScanned} file${graph.totalFilesScanned === 1 ? '' : 's'}):\n- Domain & purpose: ${graph.purpose.primaryDomain} — ${graph.purpose.summaryLine}\n- Packages/crates: ${pkgs}\n- Subsystems: ${subs}\n- Entrypoints: ${entries}\n- Cross-module dependencies: ${edges}\n- Symbol & health index: ${symLine}\n- Data flow: ${graph.purpose.dataFlow}${codeSuffix}`;
 }
 
 export function formatAdvisorReply(opts: {
@@ -4128,57 +4236,96 @@ export function formatAdvisorReply(opts: {
   const lines: string[] = [];
 
   if (locale === 'hindi') {
+    if (mode === 'brainstorm') {
+      lines.push(`इस \`${domainLabel}\` प्रोजेक्ट के लिए नए फीचर आइडिया (प्राथमिक):`);
+      lines.push('');
+      lines.push('1. नए फीचर आइडिया (New Feature Ideas):');
+      for (const idea of report.domainIdeas) {
+        lines.push(`- ${idea.title} (लक्ष्य: \`${idea.targetArea}\`): ${idea.rationale}`);
+      }
+      lines.push('');
+      lines.push('2. कोड स्वास्थ्य नोट (Real Code Health — संक्षिप्त):');
+      for (const item of report.evidenceFixes.slice(0, 2)) {
+        lines.push(`- [${item.area}] ${item.evidence}`);
+      }
+      return lines.join('\n');
+    }
     lines.push(
-      mode === 'improve'
-        ? `इस \`${domainLabel}\` प्रोजेक्ट की वास्तविक फ़ाइलों और सिंबल इंडेक्स के आधार पर सुधार और नए आइडिया:`
-        : `इस \`${domainLabel}\` प्रोजेक्ट के लिए वास्तविक सुधार और डोमेन-आधारित नए फीचर आइडिया:`,
+      `इस \`${domainLabel}\` प्रोजेक्ट की वास्तविक फ़ाइलों और सिंबल इंडेक्स के आधार पर सुधार और नए आइडिया:`,
     );
     lines.push('');
-    lines.push('1. साक्ष्य-आधारित सुधार और फिक्स (Evidence-Based Fixes):');
+    lines.push('1. वास्तविक कोड स्वास्थ्य (Real Code Health):');
     for (const item of report.evidenceFixes) {
       lines.push(`- [${item.area}] ${item.evidence} -> सुझाव: ${item.recommendation}`);
     }
     lines.push('');
-    lines.push('2. डोमेन-आधारित नए फीचर आइडिया (Domain-Aware Ideas):');
+    lines.push('2. आर्किटेक्चर और डोमेन आइडिया (Architecture & Domain Ideas):');
     for (const idea of report.domainIdeas) {
-      lines.push(`- ${idea.title} (सबसिस्टम: ${idea.targetArea}): ${idea.rationale}`);
+      lines.push(`- ${idea.title} (लक्ष्य: \`${idea.targetArea}\`): ${idea.rationale}`);
     }
     return lines.join('\n');
   }
 
   if (locale === 'hinglish') {
+    if (mode === 'brainstorm') {
+      lines.push(`Is \`${domainLabel}\` project ke liye naye feature ideas (pehle ye add kar sakte ho):`);
+      lines.push('');
+      lines.push('1. New Feature Ideas:');
+      for (const idea of report.domainIdeas) {
+        lines.push(`- ${idea.title} (target: \`${idea.targetArea}\`): ${idea.rationale}`);
+      }
+      lines.push('');
+      lines.push('2. Real Code Health (Note):');
+      for (const item of report.evidenceFixes.slice(0, 2)) {
+        lines.push(`- [${item.area}] ${item.evidence}`);
+      }
+      return lines.join('\n');
+    }
     lines.push(
-      mode === 'improve'
-        ? `Is \`${domainLabel}\` project ke repo graph aur symbol scan ke base par improvements aur ideas:`
-        : `Is \`${domainLabel}\` project ke liye real fixes aur domain-specific naye feature ideas:`,
+      `Is \`${domainLabel}\` project ke repo graph aur symbol scan ke base par improvements aur ideas:`,
     );
     lines.push('');
-    lines.push('1. Evidence-Based Fixes & Improvements:');
+    lines.push('1. Real Code Health:');
     for (const item of report.evidenceFixes) {
       lines.push(`- [${item.area}] ${item.evidence} -> Action: ${item.recommendation}`);
     }
     lines.push('');
-    lines.push('2. Domain-Aware Ideas:');
+    lines.push('2. Architecture & Domain Ideas:');
     for (const idea of report.domainIdeas) {
-      lines.push(`- ${idea.title} (target: ${idea.targetArea}): ${idea.rationale}`);
+      lines.push(`- ${idea.title} (target: \`${idea.targetArea}\`): ${idea.rationale}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (mode === 'brainstorm') {
+    lines.push(
+      `Here are domain-aware new feature ideas you can add to this \`${domainLabel}\` project:`,
+    );
+    lines.push('');
+    lines.push('1. New Feature Ideas:');
+    for (const idea of report.domainIdeas) {
+      lines.push(`- ${idea.title} (target: \`${idea.targetArea}\`): ${idea.rationale}`);
+    }
+    lines.push('');
+    lines.push('2. Real Code Health (Note):');
+    for (const item of report.evidenceFixes.slice(0, 2)) {
+      lines.push(`- [${item.area}] ${item.evidence}`);
     }
     return lines.join('\n');
   }
 
   lines.push(
-    mode === 'improve'
-      ? `Here are grounded improvements and feature ideas for this \`${domainLabel}\` project:`
-      : `Here are concrete gaps to tighten first and domain-aware ideas you can add to this \`${domainLabel}\` project:`,
+    `Here are grounded improvements and feature ideas for this \`${domainLabel}\` project:`,
   );
   lines.push('');
-  lines.push('1. Evidence-Based Fixes & Improvements:');
+  lines.push('1. Real Code Health:');
   for (const item of report.evidenceFixes) {
     lines.push(`- [${item.area}] ${item.evidence} -> Fix: ${item.recommendation}`);
   }
   lines.push('');
-  lines.push('2. Domain-Aware Ideas:');
+  lines.push('2. Architecture & Domain Ideas:');
   for (const idea of report.domainIdeas) {
-    lines.push(`- ${idea.title} (fits \`${idea.targetArea}\`): ${idea.rationale}`);
+    lines.push(`- ${idea.title} (target: \`${idea.targetArea}\`): ${idea.rationale}`);
   }
   return lines.join('\n');
 }

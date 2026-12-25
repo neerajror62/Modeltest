@@ -940,6 +940,491 @@ pub fn record_diff_review_feedback(
     let _ = store.save(guard, root);
 }
 
+/// Path for the opt-in self-improvement toggle & ranked proposals store.
+pub const SELF_IMPROVEMENTS_PATH: &str = "local_paths/rom_cache/self_improvements.json";
+const MAX_PROPOSALS: usize = 32;
+const MAX_CORRECTION_LESSONS: usize = 48;
+const MAX_AUDIT_FILE_LINES: usize = 500;
+const MAX_AUDIT_SCAN_FILES: usize = 160;
+const MAX_AUDIT_FILE_BYTES: usize = 192 * 1024;
+const CORRECTION_PROMOTION_THRESHOLD: u32 = 2;
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn clean_bounded_text(raw: &str, max_len: usize) -> String {
+    let redacted = redact_text(raw.trim());
+    let single = redacted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_utf8(&single, max_len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Applied,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionLesson {
+    pub prompt_pattern: String,
+    pub wrong_intent: String,
+    pub expected_intent: String,
+    pub count: u32,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedImprovement {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub target_path: String,
+    pub line: Option<usize>,
+    pub rationale: String,
+    pub suggested_patch: String,
+    pub score: i32,
+    pub status: ProposalStatus,
+    pub source: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfImprovementsStore {
+    pub schema_version: u32,
+    /// Base model weights are strictly frozen and read-only.
+    pub weights_frozen: bool,
+    /// Master user-controlled toggle. Strictly defaults to `false` (OFF).
+    #[serde(default)]
+    pub self_improvement_enabled: bool,
+    #[serde(default)]
+    pub last_audit_at_ms: Option<u64>,
+    #[serde(default)]
+    pub corrections: Vec<CorrectionLesson>,
+    #[serde(default)]
+    pub proposals: Vec<ProposedImprovement>,
+}
+
+impl Default for SelfImprovementsStore {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            weights_frozen: true,
+            self_improvement_enabled: false,
+            last_audit_at_ms: None,
+            corrections: Vec::new(),
+            proposals: Vec::new(),
+        }
+    }
+}
+
+impl SelfImprovementsStore {
+    pub fn load_or_default(guard: &PathGuard, root: &Path) -> Self {
+        let _lock = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(path) = checked_rom_file(guard, root, SELF_IMPROVEMENTS_PATH) else {
+            return Self::default();
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_STORE_BYTES {
+            return Self::default();
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(mut store) = serde_json::from_str::<Self>(&raw) else {
+            return Self::default();
+        };
+        if !store.weights_frozen {
+            store.weights_frozen = true;
+            store.self_improvement_enabled = false;
+        }
+        store.corrections.truncate(MAX_CORRECTION_LESSONS);
+        store.proposals.truncate(MAX_PROPOSALS);
+        store
+    }
+
+    pub fn save(&self, guard: &PathGuard, root: &Path) -> Result<(), String> {
+        let _lock = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.weights_frozen {
+            return Err("Frozen base weights invariant cannot be disabled.".to_owned());
+        }
+        let path = checked_rom_file(guard, root, SELF_IMPROVEMENTS_PATH)?;
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|_| "Could not serialize self-improvements store.".to_owned())?;
+        if json.len() as u64 > MAX_STORE_BYTES {
+            return Err("Self-improvements store exceeds bounded cache limit.".to_owned());
+        }
+        write_atomic_bytes(&path, &json)
+    }
+
+    pub fn upsert_proposal(&mut self, incoming: ProposedImprovement) {
+        if let Some(existing) = self.proposals.iter_mut().find(|p| p.id == incoming.id) {
+            if existing.status == ProposalStatus::Dismissed
+                || existing.status == ProposalStatus::Applied
+            {
+                return;
+            }
+            existing.score = existing.score.max(incoming.score);
+            existing.rationale = incoming.rationale;
+            existing.suggested_patch = incoming.suggested_patch;
+            existing.line = incoming.line;
+            return;
+        }
+        self.proposals.push(incoming);
+        self.proposals
+            .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.created_at_ms.cmp(&a.created_at_ms)));
+        if self.proposals.len() > MAX_PROPOSALS {
+            self.proposals.truncate(MAX_PROPOSALS);
+        }
+    }
+
+    pub fn record_correction(
+        &mut self,
+        prompt_pattern: &str,
+        wrong_intent: &str,
+        expected_intent: &str,
+    ) -> Option<ProposedImprovement> {
+        if !self.self_improvement_enabled {
+            return None;
+        }
+        let pattern = clean_bounded_text(prompt_pattern, 120).to_ascii_lowercase();
+        let wrong = clean_bounded_text(wrong_intent, 48);
+        let expected = clean_bounded_text(expected_intent, 48);
+        if pattern.is_empty() || wrong.is_empty() || expected.is_empty() {
+            return None;
+        }
+        let now = current_epoch_ms();
+        let mut count = 1u32;
+        if let Some(existing) = self.corrections.iter_mut().find(|c| {
+            c.prompt_pattern == pattern && c.wrong_intent == wrong && c.expected_intent == expected
+        }) {
+            existing.count = existing.count.saturating_add(1);
+            existing.updated_at_ms = now;
+            count = existing.count;
+        } else {
+            self.corrections.push(CorrectionLesson {
+                prompt_pattern: pattern.clone(),
+                wrong_intent: wrong.clone(),
+                expected_intent: expected.clone(),
+                count: 1,
+                updated_at_ms: now,
+            });
+            self.corrections
+                .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms)));
+            if self.corrections.len() > MAX_CORRECTION_LESSONS {
+                self.corrections.truncate(MAX_CORRECTION_LESSONS);
+            }
+        }
+
+        if count >= CORRECTION_PROMOTION_THRESHOLD || expected == "AnswerOnly" {
+            let id = format!(
+                "rule:{}:{}:{}",
+                normalize_key(&wrong).replace(' ', "_"),
+                normalize_key(&expected).replace(' ', "_"),
+                compute_sha256_bytes(pattern.as_bytes()).chars().take(8).collect::<String>()
+            );
+            let proposal = ProposedImprovement {
+                id,
+                kind: "intent_rule".to_owned(),
+                title: format!("Route \"{pattern}\" to {expected} instead of {wrong}"),
+                target_path: "local_paths/rom_cache/learned_patterns.json".to_owned(),
+                line: None,
+                rationale: format!(
+                    "Recorded {count} user correction(s) steering \"{pattern}\" away from {wrong}."
+                ),
+                suggested_patch: format!(
+                    "Add rejected-intent guard: pattern=\"{pattern}\", block={wrong}, prefer={expected}."
+                ),
+                score: 85 + (count.min(5) as i32) * 3,
+                status: ProposalStatus::Pending,
+                source: "correction_loop".to_owned(),
+                created_at_ms: now,
+            };
+            self.upsert_proposal(proposal.clone());
+            return Some(proposal);
+        }
+        None
+    }
+}
+
+pub fn load_self_improvement_enabled(guard: &PathGuard, root: &Path) -> bool {
+    SelfImprovementsStore::load_or_default(guard, root).self_improvement_enabled
+}
+
+pub fn set_self_improvement_enabled(
+    guard: &PathGuard,
+    root: &Path,
+    enabled: bool,
+) -> Result<SelfImprovementsStore, String> {
+    let mut store = SelfImprovementsStore::load_or_default(guard, root);
+    store.self_improvement_enabled = enabled;
+    store.save(guard, root)?;
+    Ok(store)
+}
+
+fn is_audit_eligible_code_path(rel: &str) -> bool {
+    let unix = rel.replace('\\', "/");
+    let lower = unix.to_ascii_lowercase();
+    for skip in [".github/", "target/", "node_modules/", ".git/", "build/", "dist/", "res/drawable/", "res/layout/", "res/values"] {
+        if lower.starts_with(skip) || lower.contains(&format!("/{skip}")) {
+            return false;
+        }
+    }
+    if lower.ends_with(".xml") {
+        return false;
+    }
+    lower.ends_with(".rs") || lower.ends_with(".ts") || lower.ends_with(".tsx")
+}
+
+fn is_real_todo_comment_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.contains("todo!()") || trimmed.contains("unimplemented!()") {
+        return true;
+    }
+    let comment_part = if let Some(idx) = trimmed.find("//") {
+        &trimmed[idx + 2..]
+    } else if let Some(idx) = trimmed.find("/*") {
+        &trimmed[idx + 2..]
+    } else {
+        return false;
+    };
+    let upper = comment_part.to_ascii_uppercase();
+    upper.contains("TODO") || upper.contains("FIXME") || upper.contains("XXX")
+}
+
+/// Step 1 + Step 3: Bounded code/module audit producing ranked Proposed Improvements.
+/// Strictly returns an empty list without mutating state when `self_improvement_enabled` is `false`.
+pub fn run_self_improvement_audit(
+    guard: &PathGuard,
+    root: &Path,
+    workspace_files: &[(String, String)],
+) -> Result<SelfImprovementsStore, String> {
+    let mut store = SelfImprovementsStore::load_or_default(guard, root);
+    if !store.self_improvement_enabled {
+        return Ok(store);
+    }
+    let now = current_epoch_ms();
+    let mut scanned = 0usize;
+    let mut intent_router_hits = Vec::new();
+
+    for (rel, content) in workspace_files {
+        if scanned >= MAX_AUDIT_SCAN_FILES {
+            break;
+        }
+        if !is_audit_eligible_code_path(rel) || content.len() > MAX_AUDIT_FILE_BYTES {
+            continue;
+        }
+        scanned += 1;
+        let lines: Vec<&str> = content.lines().collect();
+        let line_count = lines.len();
+
+        // Oversized engine module check (> 500 lines)
+        if line_count > MAX_AUDIT_FILE_LINES {
+            let id = format!(
+                "size:{}",
+                compute_sha256_bytes(rel.as_bytes()).chars().take(10).collect::<String>()
+            );
+            store.upsert_proposal(ProposedImprovement {
+                id,
+                kind: "split_module".to_owned(),
+                title: format!("Split oversized file {rel} ({line_count} lines)"),
+                target_path: rel.clone(),
+                line: Some(1),
+                rationale: format!(
+                    "{rel} exceeds the {MAX_AUDIT_FILE_LINES}-line maintainability target; splitting cohesive helpers reduces review & compile load."
+                ),
+                suggested_patch: format!(
+                    "Extract standalone helpers from {rel} into a sibling submodule and re-export public symbols."
+                ),
+                score: 70 + ((line_count.saturating_sub(MAX_AUDIT_FILE_LINES) / 100).min(20) as i32),
+                status: ProposalStatus::Pending,
+                source: "code_audit".to_owned(),
+                created_at_ms: now,
+            });
+        }
+
+        // Duplicate intent-routing pattern signal
+        if rel.to_ascii_lowercase().contains("intent_router")
+            || rel.to_ascii_lowercase().contains("projectcheckintent")
+        {
+            intent_router_hits.push(rel.clone());
+        }
+
+        // Real comment-only TODO / FIXME / unimplemented!() check
+        let mut todo_line: Option<usize> = None;
+        let mut unwrap_count = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if todo_line.is_none() && is_real_todo_comment_line(line) {
+                todo_line = Some(idx + 1);
+            }
+            if rel.ends_with(".rs")
+                && !line.trim_start().starts_with("//")
+                && line.contains(".unwrap()")
+                && !line.contains("#[cfg(test)]")
+            {
+                unwrap_count += 1;
+            }
+        }
+        if let Some(ln) = todo_line {
+            let id = format!(
+                "todo:{}:{ln}",
+                compute_sha256_bytes(rel.as_bytes()).chars().take(8).collect::<String>()
+            );
+            store.upsert_proposal(ProposedImprovement {
+                id,
+                kind: "resolve_todo".to_owned(),
+                title: format!("Resolve TODO/FIXME stub in {rel}:{ln}"),
+                target_path: rel.clone(),
+                line: Some(ln),
+                rationale: format!(
+                    "Found an unfinished comment marker or stub macro at line {ln} of {rel}."
+                ),
+                suggested_patch: format!(
+                    "Replace the placeholder at {rel}:{ln} with explicit bounded logic or error handling."
+                ),
+                score: 64,
+                status: ProposalStatus::Pending,
+                source: "code_audit".to_owned(),
+                created_at_ms: now,
+            });
+        }
+        if rel.ends_with(".rs") && unwrap_count >= 5 {
+            let id = format!(
+                "unwrap:{}",
+                compute_sha256_bytes(rel.as_bytes()).chars().take(10).collect::<String>()
+            );
+            store.upsert_proposal(ProposedImprovement {
+                id,
+                kind: "error_handling".to_owned(),
+                title: format!("Harden {unwrap_count} .unwrap() call(s) in {rel}"),
+                target_path: rel.clone(),
+                line: None,
+                rationale: format!(
+                    "Multiple bare .unwrap() calls in {rel} can panic on unexpected workspace input."
+                ),
+                suggested_patch: "Replace bare .unwrap() calls on external inputs with `?` or safe fallbacks.".to_owned(),
+                score: 68,
+                status: ProposalStatus::Pending,
+                source: "code_audit".to_owned(),
+                created_at_ms: now,
+            });
+        }
+    }
+
+    if intent_router_hits.len() >= 2 {
+        store.upsert_proposal(ProposedImprovement {
+            id: "routing:parity_audit".to_owned(),
+            kind: "routing_rule".to_owned(),
+            title: "Keep Rust and preview intent rules in sync".to_owned(),
+            target_path: intent_router_hits[0].clone(),
+            line: None,
+            rationale: format!(
+                "Detected {} intent-routing modules ({}); periodic parity checks avoid mismatched Hinglish/English routing.",
+                intent_router_hits.len(),
+                intent_router_hits.join(", ")
+            ),
+            suggested_patch: "Share regression test prompts across Rust intent_router tests and preview routing.".to_owned(),
+            score: 60,
+            status: ProposalStatus::Pending,
+            source: "code_audit".to_owned(),
+            created_at_ms: now,
+        });
+    }
+
+    store.last_audit_at_ms = Some(now);
+    store.save(guard, root)?;
+    Ok(store)
+}
+
+/// Step 2: Records an anonymized correction lesson when `self_improvement_enabled == true`.
+/// Strictly a no-op when disabled.
+pub fn record_correction_lesson(
+    guard: &PathGuard,
+    root: &Path,
+    prompt_pattern: &str,
+    wrong_intent: &str,
+    expected_intent: &str,
+) -> Result<Option<ProposedImprovement>, String> {
+    let mut store = SelfImprovementsStore::load_or_default(guard, root);
+    if !store.self_improvement_enabled {
+        return Ok(None);
+    }
+    let maybe_prop = store.record_correction(prompt_pattern, wrong_intent, expected_intent);
+    store.save(guard, root)?;
+    Ok(maybe_prop)
+}
+
+/// Step 4 (Apply): Requires explicit user approval. Never silently edits workspace source files.
+/// For intent-rule proposals, records a guarded rule in `learned_patterns.json`.
+/// For source-file proposals, creates a backup-first snapshot check and marks the proposal applied.
+pub fn apply_improvement_proposal(
+    guard: &PathGuard,
+    root: &Path,
+    proposal_id: &str,
+) -> Result<SelfImprovementsStore, String> {
+    let mut store = SelfImprovementsStore::load_or_default(guard, root);
+    let Some(idx) = store.proposals.iter().position(|p| p.id == proposal_id) else {
+        return Err("Proposal not found.".to_owned());
+    };
+    let prop = store.proposals[idx].clone();
+    if prop.status != ProposalStatus::Pending {
+        return Ok(store);
+    }
+
+    if prop.kind == "intent_rule" {
+        let mut learned = LearnedPatternsStore::load_or_default(guard, root);
+        let pattern = prop.title.clone();
+        learned.record_rejected_intent(&pattern, "previous_intent", "user_approved_rule");
+        let _ = learned.save(guard, root);
+    } else if !prop.target_path.is_empty() && prop.target_path != LEARNED_PATTERNS_PATH {
+        let check = guard.check_path(&prop.target_path);
+        if !check.allowed {
+            return Err("Proposal target is blocked by workspace security policy.".to_owned());
+        }
+        // Backup-first gate: if the target file exists locally, copy a backup before approval completes.
+        let src_path = root.join(&prop.target_path);
+        if src_path.is_file() {
+            let backup_dir = root.join("local_paths/backups/self_improve");
+            let _ = fs::create_dir_all(&backup_dir);
+            let backup_name = format!(
+                "{}_{}.bak",
+                compute_sha256_bytes(prop.id.as_bytes()).chars().take(8).collect::<String>(),
+                current_epoch_ms()
+            );
+            let _ = fs::copy(&src_path, backup_dir.join(backup_name));
+        }
+    }
+
+    store.proposals[idx].status = ProposalStatus::Applied;
+    store.save(guard, root)?;
+    Ok(store)
+}
+
+/// Step 4 (Dismiss): Marks a proposal dismissed so it is not re-suggested on subsequent scans.
+pub fn dismiss_improvement_proposal(
+    guard: &PathGuard,
+    root: &Path,
+    proposal_id: &str,
+) -> Result<SelfImprovementsStore, String> {
+    let mut store = SelfImprovementsStore::load_or_default(guard, root);
+    let Some(prop) = store.proposals.iter_mut().find(|p| p.id == proposal_id) else {
+        return Err("Proposal not found.".to_owned());
+    };
+    prop.status = ProposalStatus::Dismissed;
+    store.save(guard, root)?;
+    Ok(store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,5 +1499,60 @@ mod tests {
         assert_eq!(recovered.stats.quarantined_patterns, 1);
         assert!(!root.join(LEARNED_PATTERNS_PATH).exists());
         assert_eq!(fs::read_dir(root.join("local_paths/quarantine")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn self_improvement_toggle_defaults_off_and_gates_audit_and_corrections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("local_paths/rom_cache")).unwrap();
+        fs::create_dir_all(root.join("local_paths/backups")).unwrap();
+        let guard = PathGuard::new(root.to_path_buf(), None);
+
+        assert!(!load_self_improvement_enabled(&guard, root));
+        let big = (0..520).map(|i| format!("let x_{i} = {i};\n")).collect::<String>();
+        let files = vec![
+            ("src/big.rs".to_owned(), big),
+            (".github/workflows/ci.yml".to_owned(), "// TODO: ignore ci\n".to_owned()),
+            ("res/drawable/icon.xml".to_owned(), "<!-- TODO -->\n".to_owned()),
+        ];
+
+        // When OFF: zero proposals, zero corrections captured
+        let off_store = run_self_improvement_audit(&guard, root, &files).unwrap();
+        assert!(!off_store.self_improvement_enabled);
+        assert!(off_store.proposals.is_empty());
+        assert!(
+            record_correction_lesson(&guard, root, "nahi file mat banao", "CreateFile", "AnswerOnly")
+                .unwrap()
+                .is_none()
+        );
+
+        // When ON: bounded audit flags oversized code file (skips .github and XML)
+        set_self_improvement_enabled(&guard, root, true).unwrap();
+        let on_store = run_self_improvement_audit(&guard, root, &files).unwrap();
+        assert!(on_store.proposals.iter().any(|p| p.target_path == "src/big.rs"));
+        assert!(on_store.proposals.iter().all(|p| !p.target_path.contains(".github")));
+        assert!(on_store.proposals.iter().all(|p| !p.target_path.ends_with(".xml")));
+
+        // Correction produces a pending proposal; user can dismiss it
+        let corr_prop = record_correction_lesson(
+            &guard,
+            root,
+            "nahi file mat banao",
+            "CreateFile",
+            "AnswerOnly",
+        )
+        .unwrap()
+        .expect("correction proposal expected");
+        let after_dismiss = dismiss_improvement_proposal(&guard, root, &corr_prop.id).unwrap();
+        assert_eq!(
+            after_dismiss
+                .proposals
+                .iter()
+                .find(|p| p.id == corr_prop.id)
+                .unwrap()
+                .status,
+            ProposalStatus::Dismissed
+        );
     }
 }

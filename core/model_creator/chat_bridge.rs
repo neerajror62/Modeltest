@@ -13,7 +13,9 @@ use crate::hindi_locale::{
     detect_locale, format_conversational_reply_with_workspace, localize_action_reply,
     normalize_for_intent_routing, ConversationalKind, ReplyLocale,
 };
-use crate::improvement_advisor::{build_advisor_report, format_advisor_reply, AdvisorMode};
+use crate::improvement_advisor::{
+    build_advisor_report, classify_advisor_mode, format_advisor_reply,
+};
 use crate::intent_router::{
     is_question_or_howto_prompt, is_tech_advice_request, parse_user_intent, IntentContext,
     UserIntent,
@@ -24,9 +26,15 @@ use crate::path_guard::PathGuard;
 use crate::plan_first_planner::{
     build_execution_plan, format_plan_preview, is_plan_only_request, strip_plan_prefix,
 };
-use crate::repo_graph::{build_repo_graph_from_memory, format_repo_graph_summary};
-use crate::self_improvement::{format_self_learning_status_with_docs, LearnedPatternsStore};
-use crate::symbol_index::build_symbol_index_from_memory;
+use crate::repo_graph::{
+    build_repo_graph, build_repo_graph_from_memory, format_code_contents_summary,
+    format_repo_graph_summary, inspect_code_contents,
+};
+use crate::self_improvement::{
+    format_self_learning_status_with_docs, load_self_improvement_enabled,
+    record_correction_lesson, LearnedPatternsStore,
+};
+use crate::symbol_index::{build_symbol_index, build_symbol_index_from_memory};
 use crate::web_workflow_trainer::{
     format_code_logic_explanation, format_learned_workflow_detail, format_matching_workflows_note,
     is_code_logic_query, learn_repo_from_snippets, learn_topic_from_notes,
@@ -102,10 +110,81 @@ pub fn sanitize_assistant_reply(raw: &str) -> String {
     }
 }
 
+fn clean_probe_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '?' | '!'
+        )
+    })
+    .trim_end_matches('.')
+}
+
+fn is_domain_or_url_token(raw: &str) -> bool {
+    let token = clean_probe_token(raw);
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+    {
+        return true;
+    }
+    if lower.contains("://") || lower.starts_with('/') || lower.contains('\\') {
+        return false;
+    }
+    let host = lower.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let valid_labels = labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    });
+    if !valid_labels {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    matches!(
+        tld,
+        "com" | "org" | "net" | "io" | "dev" | "app" | "edu" | "gov" | "co" | "uk" | "de" | "fr"
+            | "in" | "ai" | "me" | "info" | "biz" | "xyz" | "cloud" | "tech" | "site" | "online"
+            | "store" | "gg" | "tv" | "so" | "sh" | "to" | "us" | "ca" | "au" | "jp" | "cn"
+            | "ru" | "eu" | "nl" | "page" | "link" | "build" | "docs" | "run"
+    )
+}
+
+fn find_domain_or_url_reference(text: &str) -> Option<(String, bool)> {
+    for raw in text.split_whitespace() {
+        let token = clean_probe_token(raw);
+        if !is_domain_or_url_token(token) {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let without_scheme = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .unwrap_or(&lower);
+        let host = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let is_github = host == "github.com" || host.ends_with(".github.com");
+        return Some((token.to_owned(), is_github));
+    }
+    None
+}
+
 fn find_mentioned_file_role(
     lower: &str,
 ) -> Option<(&'static str, crate::lang_rulebook::FileWorkflowInfo)> {
-    const PROBES: &[(&str, &str)] = &[
+    const EXACT_NAMES: &[(&str, &str)] = &[
         ("cargo.toml", "Cargo.toml"),
         ("cargo.lock", "Cargo.lock"),
         ("package.json", "package.json"),
@@ -113,8 +192,13 @@ fn find_mentioned_file_role(
         ("cmakelists.txt", "CMakeLists.txt"),
         ("gradle.properties", "gradle.properties"),
         ("build.gradle", "build.gradle.kts"),
+        ("build.gradle.kts", "build.gradle.kts"),
+        ("androidmanifest.xml", "AndroidManifest.xml"),
+    ];
+    const EXT_PROBES: &[(&str, &str)] = &[
         (".rs", "module.rs"),
         (".kt", "Module.kt"),
+        (".kts", "build.gradle.kts"),
         (".java", "Module.java"),
         (".tsx", "App.tsx"),
         (".ts", "module.ts"),
@@ -125,6 +209,7 @@ fn find_mentioned_file_role(
         (".sql", "query.sql"),
         (".cpp", "module.cpp"),
         (".hpp", "header.hpp"),
+        (".h", "header.h"),
         (".c", "module.c"),
         (".json", "config.json"),
         (".toml", "config.toml"),
@@ -136,9 +221,21 @@ fn find_mentioned_file_role(
         (".md", "notes.md"),
         (".txt", "notes.txt"),
     ];
-    for (needle, sample) in PROBES {
-        if lower.contains(needle) {
-            return Some((*sample, describe_file_role(sample)));
+    for raw in lower.split_whitespace() {
+        let tok = clean_probe_token(raw);
+        if tok.is_empty() || is_domain_or_url_token(tok) {
+            continue;
+        }
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        for (name, sample) in EXACT_NAMES {
+            if base == *name {
+                return Some((*sample, describe_file_role(sample)));
+            }
+        }
+        for (ext, sample) in EXT_PROBES {
+            if tok.len() > ext.len() && tok.ends_with(ext) {
+                return Some((*sample, describe_file_role(sample)));
+            }
         }
     }
     None
@@ -981,9 +1078,29 @@ fn build_scoped_conversational_reply_with_context(
     prompt: &str,
     workspace_name: Option<&str>,
     active_file: Option<&str>,
+    language: &str,
+    workspace_files: &[String],
+    workflow: Option<&FolderWorkflowSummary>,
+) -> String {
+    build_scoped_conversational_reply_with_fs(
+        prompt,
+        workspace_name,
+        active_file,
+        language,
+        workspace_files,
+        workflow,
+        None,
+    )
+}
+
+fn build_scoped_conversational_reply_with_fs(
+    prompt: &str,
+    workspace_name: Option<&str>,
+    active_file: Option<&str>,
     _language: &str,
     workspace_files: &[String],
     workflow: Option<&FolderWorkflowSummary>,
+    fs_ctx: Option<(&PathGuard, &Path, &str)>,
 ) -> String {
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1076,33 +1193,85 @@ fn build_scoped_conversational_reply_with_context(
     .iter()
     .any(|p| lower.contains(p))
     {
-        let mut mem = BTreeMap::new();
-        for f in workspace_files {
-            mem.insert(f.clone(), String::new());
-        }
         let ws_label = workspace_name.unwrap_or("workspace");
-        let graph = build_repo_graph_from_memory(ws_label, &mem);
-        let index = build_symbol_index_from_memory(&mem);
+        let (graph, index) = if let Some((guard, root, ws_id)) = fs_ctx {
+            match (
+                build_repo_graph(guard, root, ws_id),
+                build_symbol_index(guard, root, ws_id),
+            ) {
+                (Ok(g), Ok(i)) => (g, i),
+                _ => {
+                    let mut mem = BTreeMap::new();
+                    for f in workspace_files {
+                        mem.insert(f.clone(), String::new());
+                    }
+                    (
+                        build_repo_graph_from_memory(ws_label, &mem),
+                        build_symbol_index_from_memory(&mem),
+                    )
+                }
+            }
+        } else {
+            let mut mem = BTreeMap::new();
+            for f in workspace_files {
+                mem.insert(f.clone(), String::new());
+            }
+            (
+                build_repo_graph_from_memory(ws_label, &mem),
+                build_symbol_index_from_memory(&mem),
+            )
+        };
         if lower.contains("deep explain")
             || lower.contains("architecture")
             || lower.contains("repo graph")
             || lower.contains("symbol index")
         {
-            format_repo_graph_summary(&graph, Some(&index), locale)
+            let mut out = format_repo_graph_summary(&graph, Some(&index), locale);
+            if let Some((guard, root, ws_id)) = fs_ctx {
+                if let Ok(code_report) =
+                    inspect_code_contents(guard, root, ws_id, active_file, trimmed, 6)
+                {
+                    let code_summary = format_code_contents_summary(&code_report, locale);
+                    if !code_summary.is_empty() {
+                        out.push_str("\n\n");
+                        out.push_str(&code_summary);
+                    }
+                }
+            }
+            out
         } else {
-            let mode = if lower.contains("add") || lower.contains("feature") || lower.contains("idea")
-            {
-                AdvisorMode::Brainstorm
-            } else {
-                AdvisorMode::Improve
-            };
+            let mode = classify_advisor_mode(trimmed);
             let report = build_advisor_report(&graph, &index);
             format_advisor_reply(&report, locale, mode)
         }
     } else if is_workflow_learn_query(trimmed) {
-        format_workflow_learn_reply(locale, workspace_files, workflow)
+        let mut out = format_workflow_learn_reply(locale, workspace_files, workflow);
+        if let Some((guard, root, ws_id)) = fs_ctx {
+            if let Ok(code_report) =
+                inspect_code_contents(guard, root, ws_id, active_file, trimmed, 6)
+            {
+                let code_summary = format_code_contents_summary(&code_report, locale);
+                if !code_summary.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(&code_summary);
+                }
+            }
+        }
+        out
     } else if is_project_check_or_overview_query(trimmed) {
-        format_project_summary_reply(locale, active_file, workspace_files, workflow)
+        let mut out = format_project_summary_reply(locale, active_file, workspace_files, workflow);
+        if let Some((guard, root, ws_id)) = fs_ctx {
+            if let Ok(code_report) =
+                inspect_code_contents(guard, root, ws_id, active_file, trimmed, 6)
+            {
+                let code_summary = format_code_contents_summary(&code_report, locale);
+                if !code_summary.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(&code_summary);
+                }
+            }
+        }
+        out
     } else if is_tech_advice_request(trimmed, &lower) {
         build_tech_advice_reply(trimmed, workspace_name, workspace_files, None)
     } else if let Some(answer) = answer_general_coding_question(&lower, locale) {
@@ -1116,9 +1285,37 @@ fn build_scoped_conversational_reply_with_context(
         )
     } else if let Some(answer) = answer_howto_question(trimmed, &lower, locale) {
         answer
+    } else if let Some((domain_ref, is_github)) = find_domain_or_url_reference(trimmed) {
+        let kind_label = if is_github {
+            "GitHub repository/website"
+        } else {
+            "website/domain"
+        };
+        match locale {
+            ReplyLocale::HindiDevanagari => format!(
+                "`{domain_ref}` एक {kind_label} संदर्भ है (कोई लोकल सोर्स फ़ाइल नहीं)। इसे इंडेक्स करने के लिए Settings → Training खोलें।"
+            ),
+            ReplyLocale::Hinglish => format!(
+                "`{domain_ref}` ek {kind_label} reference hai (local source file nahi). Ise index karne ke liye Settings → Training kholein."
+            ),
+            ReplyLocale::English => format!(
+                "`{domain_ref}` is a {kind_label} reference, not a local workspace file. To index documentation or a GitHub repo from it, open Settings → Training."
+            ),
+        }
     } else if let Some((sample, role)) = find_mentioned_file_role(&lower) {
         let rules = compact_rules_summary(sample);
-        let detail = format!("{} {rules}", role.workflow_hint);
+        let mut detail = format!("{} {rules}", role.workflow_hint);
+        if let Some((guard, root, ws_id)) = fs_ctx {
+            if let Ok(code_report) =
+                inspect_code_contents(guard, root, ws_id, Some(sample), trimmed, 4)
+            {
+                let code_summary = format_code_contents_summary(&code_report, locale);
+                if !code_summary.is_empty() {
+                    detail.push_str("\n\n");
+                    detail.push_str(&code_summary);
+                }
+            }
+        }
         format_conversational_reply_with_workspace(
             locale,
             ConversationalKind::ActiveFileSummary,
@@ -1128,9 +1325,20 @@ fn build_scoped_conversational_reply_with_context(
             Some(&detail),
         )
     } else if let (Some(path), Some(role)) = (active_file, active_role) {
-        if is_explain_prompt(trimmed, &lower) {
+        if is_explain_prompt(trimmed, &lower) || is_code_logic_query(trimmed, &lower) {
             let rules = compact_rules_summary(path);
-            let detail = format!("{} {rules}", role.workflow_hint);
+            let mut detail = format!("{} {rules}", role.workflow_hint);
+            if let Some((guard, root, ws_id)) = fs_ctx {
+                if let Ok(code_report) =
+                    inspect_code_contents(guard, root, ws_id, Some(path), trimmed, 4)
+                {
+                    let code_summary = format_code_contents_summary(&code_report, locale);
+                    if !code_summary.is_empty() {
+                        detail.push_str("\n\n");
+                        detail.push_str(&code_summary);
+                    }
+                }
+            }
             format_conversational_reply_with_workspace(
                 locale,
                 ConversationalKind::ActiveFileSummary,
@@ -1150,14 +1358,37 @@ fn build_scoped_conversational_reply_with_context(
             )
         }
     } else {
-        format_conversational_reply_with_workspace(
+        let mut base = format_conversational_reply_with_workspace(
             locale,
             ConversationalKind::General,
             workspace_name,
             None,
             None,
             None,
-        )
+        );
+        if let Some((guard, root, ws_id)) = fs_ctx {
+            if is_code_logic_query(trimmed, &lower)
+                || lower.contains("inside")
+                || lower.contains("how ")
+                || lower.contains("xml")
+                || lower.contains("kotlin")
+                || lower.contains("rust")
+                || lower.contains("function")
+                || lower.contains("class")
+                || lower.contains("symbol")
+            {
+                if let Ok(code_report) =
+                    inspect_code_contents(guard, root, ws_id, active_file, trimmed, 6)
+                {
+                    let code_summary = format_code_contents_summary(&code_report, locale);
+                    if !code_summary.is_empty() {
+                        base.push_str("\n\n");
+                        base.push_str(&code_summary);
+                    }
+                }
+            }
+        }
+        base
     };
 
     sanitize_assistant_reply(&raw)
@@ -1386,7 +1617,7 @@ pub fn learn_web_workflow_via_bridge(
             message: "Turn on Internet for Training to fetch web links, or paste text below to index locally.".to_owned(),
             entry: None,
             entries: WebWorkflowStore::load_or_default(guard, workspace_root).entries,
-            training_internet_enabled: false,
+            training_internet_enabled: load_training_internet_enabled(guard, workspace_root),
         },
     }
 }
@@ -1428,7 +1659,7 @@ pub fn research_web_topic_via_bridge(
             message: "Turn on Internet for Training to research topics online, or paste notes below to index locally.".to_owned(),
             entry: None,
             entries: WebWorkflowStore::load_or_default(guard, workspace_root).entries,
-            training_internet_enabled: false,
+            training_internet_enabled: load_training_internet_enabled(guard, workspace_root),
         },
     }
 }
@@ -1616,13 +1847,51 @@ pub fn handle_chat_turn(
         let mut store = LearnedPatternsStore::load_or_default(guard, workspace_root);
         store.ingest_baseline_store_if_present(guard, workspace_root);
         let web_store = WebWorkflowStore::load_or_default(guard, workspace_root);
+        let si_enabled = load_self_improvement_enabled(guard, workspace_root);
+        let mut reply = format_self_learning_status_with_docs(
+            &store,
+            locale,
+            web_store.entries.len(),
+        );
+        reply.push_str(&format!(
+            "\n- Self-Improve toggle: {}.",
+            if si_enabled { "ON (proposals require user Apply/Dismiss)" } else { "OFF (no background passes or auto-proposals)" }
+        ));
         return ChatTurnResponse {
             ok: true,
-            reply: sanitize_assistant_reply(&format_self_learning_status_with_docs(
-                &store,
-                locale,
-                web_store.entries.len(),
-            )),
+            reply: sanitize_assistant_reply(&reply),
+            affected_files: Vec::new(),
+            has_diff: false,
+        };
+    }
+
+    if let UserIntent::Correction {
+        wrong_intent,
+        expected_intent,
+        ..
+    } = &intent
+    {
+        let si_enabled = load_self_improvement_enabled(guard, workspace_root);
+        let recorded = if si_enabled {
+            record_correction_lesson(guard, workspace_root, prompt, wrong_intent, expected_intent)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let reply = if let Some(prop) = recorded {
+            format!(
+                "Understood — no files were changed. Recorded a correction lesson and queued a proposal for your review: \"{}\".",
+                prop.title
+            )
+        } else if si_enabled {
+            "Understood — no files were changed. Recorded your correction locally for future intent review.".to_owned()
+        } else {
+            "Understood — no files were changed. Tell me what you'd like explained or done instead (Self-Improve is OFF, so nothing was recorded).".to_owned()
+        };
+        return ChatTurnResponse {
+            ok: true,
+            reply: sanitize_assistant_reply(&reply),
             affected_files: Vec::new(),
             has_diff: false,
         };
@@ -1658,13 +1927,14 @@ pub fn handle_chat_turn(
                 sanitize_assistant_reply(&format_learned_workflow_detail(first, locale))
             }
         } else {
-            build_scoped_conversational_reply_with_context(
+            build_scoped_conversational_reply_with_fs(
                 prompt,
                 Some(safe_ws),
                 req.active_file_path.as_deref(),
                 language,
                 &workspace_files,
                 workflow.as_ref(),
+                Some((guard, workspace_root, safe_ws)),
             )
         };
         if matched.len() > 1 {

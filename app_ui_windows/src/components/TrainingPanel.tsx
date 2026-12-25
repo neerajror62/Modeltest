@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import {
   hostBridge,
@@ -50,7 +50,15 @@ function sourceLabel(entry: WebWorkflowEntry): string {
   }
 }
 
-export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) => void }) {
+const TRAINING_INTERNET_STORAGE_KEY = 'winengine_training_internet_enabled_v1';
+
+export function TrainingPanel({
+  open = true,
+  onFeedback,
+}: {
+  open?: boolean;
+  onFeedback: (message: string) => void;
+}) {
   const [url, setUrl] = useState('');
   const [excerpt, setExcerpt] = useState('');
   const [showExcerpt, setShowExcerpt] = useState(false);
@@ -66,14 +74,33 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
   const [showTopicNotes, setShowTopicNotes] = useState(false);
   const [researchStatus, setResearchStatus] = useState<WebWorkflowStatus>('idle');
   const [researchNotice, setResearchNotice] = useState<string | null>(null);
+  const topicNotesRef = useRef<HTMLTextAreaElement>(null);
 
-  const [internetEnabled, setInternetEnabled] = useState(false);
+  function focusTopicNotesBox() {
+    setShowTopicNotes(true);
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        topicNotesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        topicNotesRef.current?.focus();
+      }, 40);
+    });
+  }
+
+  const [internetEnabled, setInternetEnabled] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' &&
+        window.localStorage.getItem(TRAINING_INTERNET_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [status, setStatus] = useState<WebWorkflowStatus>('idle');
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [entries, setEntries] = useState<WebWorkflowEntry[]>([]);
 
   useEffect(() => {
+    if (!open) return;
     let active = true;
     void hostBridge
       .getTrainingInternetEnabled()
@@ -90,6 +117,26 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
     return () => {
       active = false;
     };
+  }, [open]);
+
+  useEffect(() => {
+    const onInternetChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === 'boolean') {
+        setInternetEnabled(detail);
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === TRAINING_INTERNET_STORAGE_KEY) {
+        setInternetEnabled(ev.newValue === 'true');
+      }
+    };
+    window.addEventListener('winengine:training-internet-changed', onInternetChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('winengine:training-internet-changed', onInternetChanged);
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
 
   async function handleToggleInternet() {
@@ -99,8 +146,6 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
       const saved = await hostBridge.setTrainingInternetEnabled(next);
       setInternetEnabled(Boolean(saved));
       if (!saved) {
-        setStatus('idle');
-        setResearchStatus('idle');
         setNotice(OFFLINE_TOGGLE_NOTICE);
         setResearchNotice(OFFLINE_RESEARCH_NOTICE);
       } else {
@@ -180,6 +225,9 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
     setNotice(null);
     try {
       const reply = await hostBridge.learnRepoSnippets(trimmedUrl, validSnippets);
+      if (typeof reply.trainingInternetEnabled === 'boolean') {
+        setInternetEnabled(reply.trainingInternetEnabled);
+      }
       setStatus(reply.status);
       setNotice(reply.message);
       setEntries(reply.entries);
@@ -208,7 +256,7 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
     if (!useNotes && !internetEnabled) {
       setResearchStatus('offline');
       setResearchNotice(OFFLINE_RESEARCH_NOTICE);
-      setShowTopicNotes(true);
+      focusTopicNotesBox();
       return;
     }
 
@@ -236,12 +284,12 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
         reply.status === 'cors_blocked' ||
         reply.status === 'rate_limited'
       ) {
-        setShowTopicNotes(true);
+        focusTopicNotesBox();
       }
     } catch {
       setResearchStatus('cors_blocked');
-      setResearchNotice('Offline / CORS blocked. Paste search results or notes below to index locally.');
-      setShowTopicNotes(true);
+      setResearchNotice('CORS / preview network blocked. Paste notes below and click Index Research Notes Locally.');
+      focusTopicNotesBox();
     } finally {
       setBusy(false);
     }
@@ -268,15 +316,27 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
       setResearchNotice(null);
       try {
         const reply = await hostBridge.researchWebTopic(entry.topicQuery ?? entry.title);
+        if (typeof reply.trainingInternetEnabled === 'boolean') {
+          setInternetEnabled(reply.trainingInternetEnabled);
+        }
         setResearchStatus(reply.status);
         setResearchNotice(reply.message);
         setEntries(reply.entries);
-        if (reply.status === 'indexed') onFeedback(reply.message);
+        if (reply.status === 'indexed') {
+          onFeedback(reply.message);
+        } else if (
+          reply.status === 'offline' ||
+          reply.status === 'cors_blocked' ||
+          reply.status === 'rate_limited'
+        ) {
+          setTopicQuery(entry.topicQuery ?? entry.title);
+          focusTopicNotesBox();
+        }
       } catch {
         setResearchStatus('cors_blocked');
-        setResearchNotice('Offline / CORS blocked. Paste notes below to update this research entry.');
+        setResearchNotice('CORS / preview network blocked. Paste notes below and click Index Research Notes Locally.');
         setTopicQuery(entry.topicQuery ?? entry.title);
-        setShowTopicNotes(true);
+        focusTopicNotesBox();
       } finally {
         setBusy(false);
       }
@@ -317,7 +377,10 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
     setBusy(true);
     try {
       const reply = await hostBridge.removeWebWorkflow(entryUrl);
-      setStatus('idle');
+      if (typeof reply.trainingInternetEnabled === 'boolean') {
+        setInternetEnabled(reply.trainingInternetEnabled);
+      }
+      setStatus(reply.entries.length > 0 ? 'indexed' : 'idle');
       setNotice(reply.message);
       setEntries(reply.entries);
       onFeedback(reply.message);
@@ -346,9 +409,13 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
         <span
           role="status"
           aria-live="polite"
-          className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${STATUS_STYLE[status] ?? STATUS_STYLE.idle}`}
+          className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${
+            internetEnabled
+              ? 'border-emerald-600/60 bg-emerald-950/60 text-emerald-200'
+              : 'border-amber-600/60 bg-amber-950/60 text-amber-200'
+          }`}
         >
-          {STATUS_LABEL[status] ?? STATUS_LABEL.idle}
+          {internetEnabled ? 'Online (HTTPS)' : 'Offline'}
         </span>
       </div>
 
@@ -363,10 +430,10 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
               className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
                 internetEnabled
                   ? 'border-emerald-600/60 bg-emerald-950/60 text-emerald-200'
-                  : 'border-zinc-700 bg-zinc-800 text-zinc-300'
+                  : 'border-amber-600/60 bg-amber-950/60 text-amber-200'
               }`}
             >
-              {internetEnabled ? 'Training Online (HTTPS only)' : 'Offline (Local Only)'}
+              {internetEnabled ? 'Online (HTTPS)' : 'Offline'}
             </span>
           </div>
           <p className="text-[11px] text-zinc-400">
@@ -487,7 +554,7 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
           {researchNotice && (
             <div
               role="status"
-              className="rounded-md border border-zinc-700/80 bg-[#18181b] px-3 py-2 text-xs text-zinc-200"
+              className="whitespace-pre-line rounded-md border border-zinc-700/80 bg-[#18181b] px-3 py-2 text-xs text-zinc-200"
             >
               {researchNotice}
             </div>
@@ -505,6 +572,7 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
             {showTopicNotes && (
               <div className="mt-2 space-y-2">
                 <textarea
+                  ref={topicNotesRef}
                   aria-label="Research notes"
                   rows={3}
                   placeholder="Paste search snippets, API names, or workflow steps for this topic..."
@@ -686,29 +754,50 @@ export function TrainingPanel({ onFeedback }: { onFeedback: (message: string) =>
                 {entry.summary}
               </p>
               {entry.repoWorkflow && (
-                <div className="space-y-0.5 rounded border border-zinc-800/90 bg-[#18181b]/70 px-2.5 py-1.5 text-[10px] text-zinc-400">
-                  {(entry.repoWorkflow.pipelineStages?.length ?? 0) > 0 && (
-                    <div>Flow: {entry.repoWorkflow.pipelineStages.join(' -> ')}</div>
-                  )}
-                  {(entry.repoWorkflow.entrypoints?.length ?? 0) > 0 && (
-                    <div>Entrypoints: {entry.repoWorkflow.entrypoints.slice(0, 4).join(', ')}</div>
-                  )}
-                  {(entry.repoWorkflow.dependencyEdges?.length ?? 0) > 0 && (
-                    <div className="truncate">
-                      Edges: {entry.repoWorkflow.dependencyEdges.slice(0, 2).join('; ')}
+                <div className="space-y-1 rounded border border-zinc-800/90 bg-[#18181b]/70 px-2.5 py-2 text-[10px] text-zinc-300">
+                  {entry.repoWorkflow.purpose && (
+                    <div>
+                      <span className="font-semibold text-zinc-200">Purpose:</span>{' '}
+                      <span className="text-zinc-400">{entry.repoWorkflow.purpose}</span>
                     </div>
                   )}
-                  {(entry.repoWorkflow.publicSymbols?.length ?? 0) > 0 && (
+                  {((entry.repoWorkflow.entrypoints?.length ?? 0) > 0 ||
+                    (entry.repoWorkflow.workspaceModules?.length ?? 0) > 0) && (
                     <div className="truncate">
-                      Symbols: {entry.repoWorkflow.publicSymbols.slice(0, 3).join(', ')}
+                      <span className="font-semibold text-zinc-200">Entry Point &amp; Modules:</span>{' '}
+                      <span className="text-zinc-400">
+                        {[
+                          entry.repoWorkflow.entrypoints?.slice(0, 2).join(', '),
+                          entry.repoWorkflow.workspaceModules?.slice(0, 4).join(', '),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    </div>
+                  )}
+                  {((entry.repoWorkflow.executionFlow?.length ?? 0) > 0 ||
+                    (entry.repoWorkflow.pipelineStages?.length ?? 0) > 0) && (
+                    <div>
+                      <span className="font-semibold text-zinc-200">How it works:</span>{' '}
+                      <span className="text-zinc-400">
+                        {((entry.repoWorkflow.executionFlow?.length ?? 0) > 0
+                          ? entry.repoWorkflow.executionFlow!
+                          : entry.repoWorkflow.pipelineStages
+                        ).join(' -> ')}
+                      </span>
+                    </div>
+                  )}
+                  {(entry.repoWorkflow.dependencyEdges?.length ?? 0) > 0 && (
+                    <div className="truncate text-zinc-500">
+                      Edges: {entry.repoWorkflow.dependencyEdges.slice(0, 2).join('; ')}
                     </div>
                   )}
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500">
                 <span>Source: {sourceLabel(entry)}</span>
-                {entry.repoWorkflow && (
-                  <span>· {entry.repoWorkflow.filesAnalyzed ?? 0} files analyzed</span>
+                {entry.repoWorkflow && (entry.repoWorkflow.filesAnalyzed ?? 0) > 0 && (
+                  <span>· {entry.repoWorkflow.filesAnalyzed} files analyzed</span>
                 )}
                 {(entry.headings?.length ?? 0) > 0 && (
                   <span>· {entry.headings.length} headings</span>

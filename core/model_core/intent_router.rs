@@ -13,6 +13,7 @@ pub enum UserIntent {
     SearchCode(String),
     CreateFile { path: String, goal: String },
     CreateFromLearnedRepo { query: String },
+    MirrorLearnedRepo { query: String },
     EditSingleFile { path: String, instruction: String },
     EditBatch { goal: String },
     CheckSummary,
@@ -23,6 +24,87 @@ pub enum UserIntent {
     DeepExplain,
     SelfAudit,
     TechAdvice,
+    ResearchTopic {
+        query: String,
+        prefer_github: bool,
+    },
+    Correction {
+        wrong_intent: String,
+        expected_intent: String,
+        instruction: String,
+    },
+}
+
+/// Short-term rolling context entry (last 3–5 turns) for resolving follow-ups
+/// like `"isko fix karo"`, `"aur add karo"`, or `"same pattern yahan lagao"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortTermTurn {
+    pub prompt: String,
+    pub intent_kind: String,
+    pub target_file: Option<String>,
+    pub topic: Option<String>,
+}
+
+const MAX_SHORT_TERM_TURNS: usize = 5;
+
+pub fn push_short_term_turn(history: &mut Vec<ShortTermTurn>, turn: ShortTermTurn) {
+    history.push(turn);
+    if history.len() > MAX_SHORT_TERM_TURNS {
+        let drop_count = history.len() - MAX_SHORT_TERM_TURNS;
+        history.drain(0..drop_count);
+    }
+}
+
+/// Resolves concise Hinglish/English follow-up references using recent turn history.
+pub fn resolve_follow_up_prompt(prompt: &str, history: &[ShortTermTurn]) -> String {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(last) = history.last() else {
+        return trimmed.to_owned();
+    };
+    let is_fix_followup = [
+        "isko fix karo",
+        "isse fix karo",
+        "isey fix karo",
+        "fix it",
+        "fix this",
+        "isko theek karo",
+        "isko sudharo",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if is_fix_followup {
+        if let Some(target) = &last.target_file {
+            return format!("fix {target}");
+        }
+    }
+    let is_more_followup = [
+        "aur add karo",
+        "or add karo",
+        "more ideas",
+        "aur ideas",
+        "aur batao",
+        "add more",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if is_more_followup && (last.intent_kind == "idea_brainstorm" || last.intent_kind == "improve_project") {
+        return "suggest new features".to_owned();
+    }
+    let is_same_pattern = [
+        "same pattern yahan lagao",
+        "same pattern here",
+        "yahi pattern lagao",
+        "apply same pattern",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if is_same_pattern {
+        if let Some(topic) = &last.topic {
+            return format!("copy same workflow from {topic}");
+        }
+    }
+    trimmed.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +171,61 @@ fn clean_token(raw: &str) -> &str {
     .trim_end_matches('.')
 }
 
+fn is_domain_or_url_token(raw: &str) -> bool {
+    let token = clean_token(raw);
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+    {
+        return true;
+    }
+    if lower.contains("://") || lower.starts_with('/') || lower.contains('\\') {
+        return false;
+    }
+    let host = lower.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let valid_labels = labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    });
+    if !valid_labels {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    matches!(
+        tld,
+        "com" | "org" | "net" | "io" | "dev" | "app" | "edu" | "gov" | "co" | "uk" | "de" | "fr"
+            | "in" | "ai" | "me" | "info" | "biz" | "xyz" | "cloud" | "tech" | "site" | "online"
+            | "store" | "gg" | "tv" | "so" | "sh" | "to" | "us" | "ca" | "au" | "jp" | "cn"
+            | "ru" | "eu" | "nl" | "page" | "link" | "build" | "docs" | "run"
+    )
+}
+
+fn has_strict_extension_token(lower_prompt: &str, ext: &str) -> bool {
+    lower_prompt.split_whitespace().any(|raw| {
+        let tok = clean_token(raw);
+        if tok.is_empty() || is_domain_or_url_token(tok) {
+            return false;
+        }
+        tok.len() > ext.len() && tok.to_ascii_lowercase().ends_with(ext)
+    })
+}
+
 fn looks_like_path(token: &str) -> bool {
-    if token.is_empty() || token.len() > 240 || token.contains("://") {
+    if token.is_empty() || token.len() > 240 || token.contains("://") || is_domain_or_url_token(token) {
         return false;
     }
     let lower = token.to_ascii_lowercase();
@@ -602,7 +737,60 @@ fn is_quoted_or_word_literal_search(trimmed: &str, lower: &str) -> bool {
     false
 }
 
+/// Detects explicit commands to mirror a learned GitHub repo's real folder tree,
+/// filenames, and cached source code into the active workspace.
+pub fn is_mirror_learned_repo_request(trimmed: &str, lower: &str) -> bool {
+    if trimmed.is_empty() || lower.starts_with('/') {
+        return false;
+    }
+    if is_question_or_howto_prompt(trimmed, lower) {
+        return false;
+    }
+    if [
+        "copy same workflow",
+        "create same here",
+        "mirror repo",
+        "mirror learned repo",
+        "mirror github",
+        "same folder files and codes",
+        "same folder files and code",
+        "same folder files",
+        "same files and codes",
+        "same files and code",
+        "same folder and files",
+        "copy same repo",
+        "create same repo",
+        "clone same",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    let has_action_verb = ["copy", "create", "mirror", "clone", "recreate"]
+        .iter()
+        .any(|v| contains_word_phrase(lower, v));
+    let has_same = contains_word_phrase(lower, "same") || contains_word_phrase(lower, "exact");
+    let has_target = [
+        "workflow",
+        "repo",
+        "repository",
+        "folder",
+        "folders",
+        "file",
+        "files",
+        "code",
+        "codes",
+    ]
+    .iter()
+    .any(|t| contains_word_phrase(lower, t));
+    has_action_verb && has_same && has_target
+}
+
 pub fn is_repo_scaffold_create_request(trimmed: &str, lower: &str) -> bool {
+    if is_mirror_learned_repo_request(trimmed, lower) {
+        return true;
+    }
     if trimmed.is_empty() || lower.starts_with('/') {
         return false;
     }
@@ -749,13 +937,19 @@ fn is_idea_brainstorm_request(trimmed: &str, lower: &str) -> bool {
         "ideas do",
         "idea do",
         "kya add kar",
+        "or kya add kar",
+        "aur kya add kar",
+        "isme or kya add",
+        "isme aur kya add",
         "kya naya add",
+        "kya naye improvements",
+        "naye improvements",
         "kya jodein",
         "kya jodo",
     ]
     .iter()
     .any(|p| contains_word_phrase(lower, p))
-        || ["नए फीचर", "आइडिया दो", "क्या जोड़ें", "क्या ऐड कर"]
+        || ["नए फीचर", "नए सुधार", "आइडिया दो", "क्या जोड़ें", "क्या ऐड कर"]
             .iter()
             .any(|p| trimmed.contains(p))
         || ((contains_word_phrase(lower, "idea") || contains_word_phrase(lower, "ideas"))
@@ -789,12 +983,15 @@ fn is_improve_project_request(trimmed: &str, lower: &str) -> bool {
         "kya sudhar",
         "kaise sudharein",
         "kaise behtar",
+        "code improve kaise",
+        "improve kaise karein",
+        "improve kaise kare",
         "project sudharo",
         "sudhar karein",
     ]
     .iter()
     .any(|p| contains_word_phrase(lower, p))
-        || ["प्रोजेक्ट सुधार", "कैसे सुधार", "क्या सुधार"]
+        || ["प्रोजेक्ट सुधार", "कोड सुधार", "कैसे सुधार", "क्या सुधार"]
             .iter()
             .any(|p| trimmed.contains(p))
         || ((contains_word_phrase(lower, "improve") || contains_word_phrase(lower, "improvements"))
@@ -854,6 +1051,8 @@ fn is_compile_diagnostics_request(
         "issues nikalo",
         "issues dhoondo",
         "errors check karo",
+        "bugs check karo",
+        "bug check karo",
         "compile karo",
         "diagnostics",
         "problems",
@@ -1115,47 +1314,58 @@ fn is_create_request(lower: &str) -> bool {
 }
 
 fn infer_default_filename(lower: &str) -> &'static str {
-    if contains_word_phrase(lower, "txt") || lower.contains("text file") || lower.contains(".txt")
+    if contains_word_phrase(lower, "txt")
+        || lower.contains("text file")
+        || has_strict_extension_token(lower, ".txt")
     {
         return "notes.txt";
     }
-    if contains_word_phrase(lower, "markdown") || lower.contains(".md") {
+    if contains_word_phrase(lower, "markdown") || has_strict_extension_token(lower, ".md") {
         return "notes.md";
     }
-    if contains_word_phrase(lower, "rust") || lower.contains(".rs") {
+    if contains_word_phrase(lower, "rust") || has_strict_extension_token(lower, ".rs") {
         return "module.rs";
     }
-    if contains_word_phrase(lower, "typescript") || lower.contains(".ts") {
-        return "module.ts";
-    }
-    if lower.contains(".tsx") {
+    if has_strict_extension_token(lower, ".tsx") {
         return "Component.tsx";
     }
-    if contains_word_phrase(lower, "javascript") || lower.contains(".js") {
+    if contains_word_phrase(lower, "typescript") || has_strict_extension_token(lower, ".ts") {
+        return "module.ts";
+    }
+    if contains_word_phrase(lower, "javascript") || has_strict_extension_token(lower, ".js") {
         return "module.js";
     }
-    if contains_word_phrase(lower, "kotlin") || lower.contains(".kt") {
+    if contains_word_phrase(lower, "kotlin") || has_strict_extension_token(lower, ".kt") {
         return "Module.kt";
     }
-    if contains_word_phrase(lower, "java") || lower.contains(".java") {
+    if contains_word_phrase(lower, "java") || has_strict_extension_token(lower, ".java") {
         return "Module.java";
     }
-    if contains_word_phrase(lower, "cpp") || lower.contains("c++") || lower.contains(".cpp") {
+    if contains_word_phrase(lower, "cpp")
+        || lower.contains("c++")
+        || has_strict_extension_token(lower, ".cpp")
+    {
         return "module.cpp";
     }
-    if contains_word_phrase(lower, "json") || lower.contains(".json") {
+    if has_strict_extension_token(lower, ".c") {
+        return "module.c";
+    }
+    if contains_word_phrase(lower, "json") || has_strict_extension_token(lower, ".json") {
         return "config.json";
     }
-    if contains_word_phrase(lower, "toml") || lower.contains(".toml") {
+    if contains_word_phrase(lower, "toml") || has_strict_extension_token(lower, ".toml") {
         return "config.toml";
     }
-    if contains_word_phrase(lower, "yaml") || lower.contains(".yaml") || lower.contains(".yml") {
+    if contains_word_phrase(lower, "yaml")
+        || has_strict_extension_token(lower, ".yaml")
+        || has_strict_extension_token(lower, ".yml")
+    {
         return "config.yaml";
     }
-    if contains_word_phrase(lower, "xml") || lower.contains(".xml") {
+    if contains_word_phrase(lower, "xml") || has_strict_extension_token(lower, ".xml") {
         return "config.xml";
     }
-    if contains_word_phrase(lower, "css") || lower.contains(".css") {
+    if contains_word_phrase(lower, "css") || has_strict_extension_token(lower, ".css") {
         return "styles.css";
     }
     "notes.txt"
@@ -1299,10 +1509,118 @@ fn is_single_edit_request(lower: &str) -> bool {
         "delete",
         "rename",
         "replace",
+        "split",
         "add ",
     ]
     .iter()
     .any(|v| contains_word_phrase(lower, v.trim()))
+}
+
+/// Detects user correction / disambiguation prompts (English, Hinglish, Hindi).
+/// Never edits files; feeds the Self-Improvement lesson recorder only when enabled.
+pub fn detect_correction_intent(
+    trimmed: &str,
+    lower: &str,
+) -> Option<(String, String)> {
+    let cleaned = lower
+        .trim_end_matches(|c: char| matches!(c, '?' | '!' | '.'))
+        .trim();
+    if [
+        "nahi, file mat banao",
+        "nahi file mat banao",
+        "file mat banao",
+        "no, don't create a file",
+        "don't create a file",
+        "dont create a file",
+        "do not create a file",
+        "sirf samjhao",
+        "just explain",
+        "only explain",
+    ]
+    .iter()
+    .any(|p| cleaned.contains(p))
+        || ["फ़ाइल मत बनाओ", "सिर्फ समझाओ", "केवल समझाओ"]
+            .iter()
+            .any(|p| trimmed.contains(p))
+    {
+        return Some(("CreateFile".to_owned(), "AnswerOnly".to_owned()));
+    }
+    if [
+        "galat repo uthaya",
+        "galat repo",
+        "wrong repo",
+        "wrong repository",
+    ]
+    .iter()
+    .any(|p| cleaned.contains(p))
+        || ["गलत रेपो"].iter().any(|p| trimmed.contains(p))
+    {
+        return Some(("ResearchRepo".to_owned(), "ResearchTopic".to_owned()));
+    }
+    if [
+        "complete code chahiye",
+        "poora code chahiye",
+        "full code chahiye",
+        "incomplete mirror",
+        "need complete code",
+    ]
+    .iter()
+    .any(|p| cleaned.contains(p))
+        || ["पूरा कोड चाहिए"].iter().any(|p| trimmed.contains(p))
+    {
+        return Some(("PartialMirror".to_owned(), "MirrorLearnedRepo".to_owned()));
+    }
+    if matches!(
+        cleaned,
+        "nahi yeh nahi" | "nahi ye nahi" | "galat" | "galat hai" | "wrong" | "not that"
+    ) || matches!(
+        trimmed.trim_end_matches(|c: char| matches!(c, '।' | '?' | '!' | '.')).trim(),
+        "नहीं यह नहीं" | "गलत" | "गलत है"
+    ) {
+        return Some(("PreviousIntent".to_owned(), "AnswerOnly".to_owned()));
+    }
+    None
+}
+
+/// Detects natural-language Research & Train queries (GitHub / Bing / topic notes).
+pub fn detect_research_topic_request(trimmed: &str, lower: &str) -> Option<(String, bool)> {
+    let cleaned = lower
+        .trim_end_matches(|c: char| matches!(c, '?' | '!' | '.'))
+        .trim();
+    let is_github = cleaned.contains("github pe ")
+        || cleaned.contains("github par ")
+        || cleaned.contains("on github")
+        || cleaned.contains("search github for ");
+    let is_bing = cleaned.contains("bing pe ")
+        || cleaned.contains("bing par ")
+        || cleaned.contains("bing search");
+    let is_research = cleaned.starts_with("research about ")
+        || cleaned.starts_with("research on ")
+        || (cleaned.contains("search karke notes banao") || cleaned.contains("notes banao") && (is_bing || is_github));
+    if !is_github && !is_bing && !is_research {
+        return None;
+    }
+    let query = trimmed
+        .replace("github pe ", "")
+        .replace("GitHub pe ", "")
+        .replace("github par ", "")
+        .replace("GitHub par ", "")
+        .replace("bing pe ", "")
+        .replace("Bing pe ", "")
+        .replace("bing par ", "")
+        .replace("Bing par ", "")
+        .replace("search karke notes banao", "")
+        .replace("search karo", "")
+        .replace("research about ", "")
+        .replace("research on ", "")
+        .replace("on github", "")
+        .replace("on GitHub", "")
+        .trim()
+        .to_owned();
+    if query.is_empty() {
+        return None;
+    }
+    Some((query, is_github))
 }
 
 fn is_search_request(lower: &str) -> bool {
@@ -1652,6 +1970,21 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
         return Ok(UserIntent::SelfAudit);
     }
 
+    if let Some((wrong_intent, expected_intent)) = detect_correction_intent(trimmed, &lower) {
+        return Ok(UserIntent::Correction {
+            wrong_intent,
+            expected_intent,
+            instruction: trimmed.to_owned(),
+        });
+    }
+
+    if let Some((query, prefer_github)) = detect_research_topic_request(trimmed, &lower) {
+        return Ok(UserIntent::ResearchTopic {
+            query,
+            prefer_github,
+        });
+    }
+
     if is_tech_advice_request(trimmed, &lower) {
         return Ok(UserIntent::TechAdvice);
     }
@@ -1659,6 +1992,11 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
     // Explicit imperative file actions run BEFORE learned-workflow / deep-explain lookup,
     // while Question-First Guard strictly blocks how-to/advice questions from mutating files.
     if !is_question_or_howto_prompt(trimmed, &lower) {
+        if is_mirror_learned_repo_request(trimmed, &lower) {
+            return Ok(UserIntent::MirrorLearnedRepo {
+                query: trimmed.to_owned(),
+            });
+        }
         if is_repo_scaffold_create_request(trimmed, &lower) && validated_paths.is_empty() {
             return Ok(UserIntent::CreateFromLearnedRepo {
                 query: trimmed.to_owned(),
@@ -2088,5 +2426,47 @@ mod tests {
                 "failed to route '{self_audit_prompt}' to SelfAudit"
             );
         }
+
+        // Multilingual correction, research, idea-first, and split-file checks
+        assert!(matches!(
+            parse_user_intent("nahi, file mat banao", &ctx).unwrap(),
+            UserIntent::Correction { .. }
+        ));
+        assert!(matches!(
+            parse_user_intent("sirf samjhao", &ctx).unwrap(),
+            UserIntent::Correction { .. }
+        ));
+        assert!(matches!(
+            parse_user_intent("galat repo uthaya", &ctx).unwrap(),
+            UserIntent::Correction { .. }
+        ));
+        assert!(matches!(
+            parse_user_intent("github pe local llm search karo", &ctx).unwrap(),
+            UserIntent::ResearchTopic { prefer_github: true, .. }
+        ));
+        assert!(matches!(
+            parse_user_intent("bing pe search karke notes banao", &ctx).unwrap(),
+            UserIntent::ResearchTopic { prefer_github: false, .. }
+        ));
+        assert_eq!(
+            parse_user_intent("isme or kya add kar sakta hu?", &ctx).unwrap(),
+            UserIntent::IdeaBrainstorm
+        );
+        assert_eq!(
+            parse_user_intent("bugs check karo", &ctx).unwrap(),
+            UserIntent::CompileDiagnostics
+        );
+
+        let mut hist = Vec::new();
+        push_short_term_turn(
+            &mut hist,
+            ShortTermTurn {
+                prompt: "audit MainActivity.kt".to_owned(),
+                intent_kind: "check_summary".to_owned(),
+                target_file: Some("MainActivity.kt".to_owned()),
+                topic: None,
+            },
+        );
+        assert_eq!(resolve_follow_up_prompt("isko fix karo", &hist), "fix MainActivity.kt");
     }
 }

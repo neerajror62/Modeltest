@@ -1,5 +1,6 @@
-import { FileDiff as FileDiffIcon, Send, Square, Trash2 } from 'lucide-react';
+import { Check, FileDiff as FileDiffIcon, Send, Square, Trash2, X } from 'lucide-react';
 import { useRef, useState } from 'react';
+import type { ProposedImprovement } from '../../host/bridge';
 
 export interface ChatMessage {
   id: string;
@@ -20,6 +21,8 @@ interface ChatPanelProps {
   onSend: (prompt: string, signal: AbortSignal) => Promise<string | ChatSendResult>;
   onViewChanges?: (affectedFiles: string[]) => void;
   compact?: boolean;
+  pendingProposals?: ProposedImprovement[];
+  onProposalAction?: (proposalId: string, action: 'apply' | 'dismiss') => void;
 }
 
 export function sanitizeAssistantReply(raw: string): string {
@@ -41,7 +44,14 @@ export function sanitizeAssistantReply(raw: string): string {
   return cleaned || 'Done.';
 }
 
-export function ChatPanel({ activeFilePath, onSend, onViewChanges, compact = false }: ChatPanelProps) {
+export function ChatPanel({
+  activeFilePath,
+  onSend,
+  onViewChanges,
+  compact = false,
+  pendingProposals = [],
+  onProposalAction,
+}: ChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [prompt, setPrompt] = useState('');
   const [pending, setPending] = useState(false);
@@ -192,6 +202,42 @@ export function ChatPanel({ activeFilePath, onSend, onViewChanges, compact = fal
           </div>
         )}
       </div>
+
+      {pendingProposals.length > 0 && onProposalAction && (
+        <div
+          aria-label="Pending improvement proposals"
+          className={`shrink-0 border-t border-zinc-800 bg-[#1a1b20] py-2 space-y-1.5 ${compact ? 'px-3' : 'px-5'}`}
+        >
+          {pendingProposals.slice(0, 2).map((prop) => (
+            <div
+              key={prop.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-700/80 bg-[#1f2024] px-2.5 py-1.5 text-[11px]"
+            >
+              <span className="min-w-0 flex-1 truncate text-zinc-200" title={prop.rationale}>
+                Proposed: {prop.title}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onProposalAction(prop.id, 'apply')}
+                  className="inline-flex items-center gap-1 rounded border border-emerald-600/60 bg-emerald-950/60 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-900/60"
+                >
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onProposalAction(prop.id, 'dismiss')}
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 font-medium text-zinc-300 hover:bg-zinc-700"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       <form
         onSubmit={handleSubmit}

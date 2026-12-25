@@ -158,6 +158,20 @@ pub fn build_execution_plan(
             plan_only,
             blocked_reason: None,
         },
+        Ok(UserIntent::MirrorLearnedRepo { query }) => ExecutionPlan {
+            goal,
+            intent_kind: "mirror_learned_repo".to_owned(),
+            detected_languages,
+            target_files,
+            steps: vec![
+                format!("Match `{query}` against locally indexed repository snapshots and file tree."),
+                "Validate every real relative path under PathGuard and backup existing files before overwriting.".to_owned(),
+                "Write all cached source files, open primary entrypoint, and report any missing paths.".to_owned(),
+            ],
+            requires_backup: true,
+            plan_only,
+            blocked_reason: None,
+        },
         Ok(UserIntent::EditSingleFile { path, .. }) => {
             target_files.push(path.clone());
             let spec = detect_language_spec(path);
@@ -373,6 +387,35 @@ pub fn build_execution_plan(
             steps: vec![
                 "Inspect bounded local ROM learned-patterns store (with frozen quantized base weights).".to_owned(),
                 "Summarize typo memory, compile/review feedback counts, and quarantine gate status in plain language.".to_owned(),
+            ],
+            requires_backup: false,
+            plan_only,
+            blocked_reason: None,
+        },
+        Ok(UserIntent::Correction { expected_intent, .. }) => ExecutionPlan {
+            goal,
+            intent_kind: "correction".to_owned(),
+            detected_languages,
+            target_files,
+            steps: vec![
+                "Stop the previous unwanted action without editing files.".to_owned(),
+                format!("Switch to {expected_intent} and record the lesson only if Self-Improve is ON."),
+            ],
+            requires_backup: false,
+            plan_only,
+            blocked_reason: None,
+        },
+        Ok(UserIntent::ResearchTopic { query, prefer_github }) => ExecutionPlan {
+            goal,
+            intent_kind: "research_topic".to_owned(),
+            detected_languages,
+            target_files,
+            steps: vec![
+                format!(
+                    "Route \"{query}\" to Research & Train ({}).",
+                    if *prefer_github { "GitHub first" } else { "topic research" }
+                ),
+                "Respect the Internet for Training toggle before making any network request.".to_owned(),
             ],
             requires_backup: false,
             plan_only,

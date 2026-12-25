@@ -6,9 +6,16 @@ export type PowerAction = 'ON' | 'PAUSE' | 'RESUME' | 'SHUTDOWN';
 interface TopPowerBarProps {
   engineState: 'OFF' | 'RUNNING' | 'PAUSED';
   onAction: (action: PowerAction) => Promise<void>;
+  selfImprovementEnabled?: boolean;
+  onToggleSelfImprovement?: () => void;
 }
 
-export function TopPowerBar({ engineState, onAction }: TopPowerBarProps) {
+export function TopPowerBar({
+  engineState,
+  onAction,
+  selfImprovementEnabled = false,
+  onToggleSelfImprovement,
+}: TopPowerBarProps) {
   const [busy, setBusy] = useState<PowerAction | null>(null);
 
   const run = async (action: PowerAction) => {
@@ -98,6 +105,25 @@ export function TopPowerBar({ engineState, onAction }: TopPowerBarProps) {
       >
         <Play className="h-3 w-3" aria-hidden="true" />
         Resume
+      </button>
+      <span className="mx-0.5 h-3.5 w-px bg-zinc-700/80 shrink-0" aria-hidden="true" />
+      <button
+        type="button"
+        aria-label="Toggle Self-Improvement"
+        aria-pressed={selfImprovementEnabled}
+        title={
+          selfImprovementEnabled
+            ? 'Self-Improve is ON — click to turn OFF'
+            : 'Self-Improve is OFF — click to turn ON'
+        }
+        onClick={() => onToggleSelfImprovement?.()}
+        className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors border ${
+          selfImprovementEnabled
+            ? 'border-emerald-600/50 bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30'
+            : 'border-zinc-700/80 bg-zinc-800/70 text-zinc-400 hover:bg-zinc-700/70 hover:text-zinc-200'
+        }`}
+      >
+        Self-Improve: {selfImprovementEnabled ? 'ON' : 'OFF'}
       </button>
     </div>
   );

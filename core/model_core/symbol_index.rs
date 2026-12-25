@@ -134,11 +134,28 @@ fn is_sensitive_or_restricted_rel(guard: &PathGuard, root: &Path, full: &Path, r
     false
 }
 
+fn is_android_xml_or_resource_path(rel_lower: &str) -> bool {
+    let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+    rel_lower.ends_with(".xml")
+        || base == "androidmanifest.xml"
+        || rel_lower.contains("/res/layout/")
+        || rel_lower.starts_with("res/layout/")
+        || rel_lower.contains("/res/values")
+        || rel_lower.starts_with("res/values")
+        || rel_lower.contains("/res/drawable")
+        || rel_lower.starts_with("res/drawable")
+}
+
+/// Real code-logic files eligible for oversized, stub, and missing-test health checks.
+/// Strictly excludes XML, AndroidManifest, layouts, values/strings, drawables, and build scripts.
 fn is_source_code_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
+    if is_android_xml_or_resource_path(&lower) {
+        return false;
+    }
     [
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".kt", ".kts",
-        ".java", ".py", ".go", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".kt", ".java",
+        ".py", ".go", ".c", ".cc", ".cpp", ".cxx",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -327,15 +344,75 @@ fn contains_marker_word(text: &str, needle: &str) -> bool {
     false
 }
 
-fn extract_marker(line_text: &str) -> Option<(&'static str, String)> {
+fn strip_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == q {
+                in_quote = None;
+                out.push(q);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_comment_segment(trimmed: &str, rel_lower: &str) -> Option<String> {
+    if is_android_xml_or_resource_path(rel_lower) {
+        if let Some(start) = trimmed.find("<!--") {
+            let after = &trimmed[start + 4..];
+            let body = after.split("-->").next().unwrap_or(after);
+            return Some(body.to_owned());
+        }
+        return None;
+    }
+    if rel_lower.ends_with(".py") {
+        let stripped = strip_quoted_literals(trimmed);
+        return stripped.find('#').map(|idx| stripped[idx + 1..].to_owned());
+    }
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return Some(trimmed.to_owned());
+    }
+    let stripped = strip_quoted_literals(trimmed);
+    if let Some(idx) = stripped.find("//") {
+        return Some(stripped[idx + 2..].to_owned());
+    }
+    if let Some(idx) = stripped.find("/*") {
+        return Some(stripped[idx + 2..].to_owned());
+    }
+    None
+}
+
+/// Flags only real comment markers (`TODO`, `FIXME`, `XXX`) or non-string Rust
+/// placeholder macros (`todo!()`, `unimplemented!()`). Never matches normal XML strings
+/// such as `<string name="str_apply_to_all">`.
+fn extract_marker(line_text: &str, rel_lower: &str) -> Option<(&'static str, String)> {
     let trimmed = line_text.trim();
-    if trimmed.contains("unimplemented!(") {
-        return Some(("unimplemented!", trimmed.chars().take(100).collect()));
+    if trimmed.is_empty() {
+        return None;
     }
-    if trimmed.contains("todo!(") {
-        return Some(("todo!", trimmed.chars().take(100).collect()));
+    let is_code_comment =
+        trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*');
+    if !is_android_xml_or_resource_path(rel_lower) && !is_code_comment {
+        let code_no_strings = strip_quoted_literals(trimmed);
+        if code_no_strings.contains("unimplemented!(") {
+            return Some(("unimplemented!", trimmed.chars().take(100).collect()));
+        }
+        if code_no_strings.contains("todo!(") {
+            return Some(("todo!", trimmed.chars().take(100).collect()));
+        }
     }
-    let upper = trimmed.to_ascii_uppercase();
+    let comment_text = extract_comment_segment(trimmed, rel_lower)?;
+    let upper = comment_text.to_ascii_uppercase();
     for kw in ["FIXME", "TODO", "XXX"] {
         if contains_marker_word(&upper, kw) {
             return Some((kw, trimmed.chars().take(100).collect()));
@@ -433,6 +510,7 @@ fn assemble_symbol_index(files: &BTreeMap<String, String>, truncated: bool) -> S
                 || trimmed.contains("describe(")
                 || trimmed.contains("it(")
                 || trimmed.contains("test(")
+                || trimmed.contains("@Test")
             {
                 has_inline_tests = true;
             }
@@ -460,7 +538,7 @@ fn assemble_symbol_index(files: &BTreeMap<String, String>, truncated: bool) -> S
                 }
             }
 
-            if let Some((kind, excerpt)) = extract_marker(line) {
+            if let Some((kind, excerpt)) = extract_marker(line, &rel_lower) {
                 marker_count += 1;
                 if index.markers.len() < MAX_MARKERS {
                     index.markers.push(CodeMarker {
@@ -729,5 +807,33 @@ mod tests {
             .oversized_files
             .iter()
             .any(|g| g.file_path == "crates/timeline/src/engine.rs"));
+    }
+
+    #[test]
+    fn skips_xml_manifest_drawables_and_normal_strings_from_health_checks() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/src/main/AndroidManifest.xml".to_owned(),
+            "<manifest><application android:name=\".App\"><activity android:name=\".MainActivity\"/></application></manifest>".to_owned(),
+        );
+        files.insert(
+            "app/src/main/res/drawable/ic_play.xml".to_owned(),
+            "<vector android:width=\"24dp\" android:height=\"24dp\"><path android:pathData=\"M8,5v14l11,-7z\"/></vector>".to_owned(),
+        );
+        files.insert(
+            "app/src/main/res/layout/activity_main.xml".to_owned(),
+            "<LinearLayout><Button android:id=\"@+id/btn_export\"/></LinearLayout>".to_owned(),
+        );
+        files.insert(
+            "app/src/main/res/values/strings.xml".to_owned(),
+            "<resources><string name=\"str_apply_to_all\">Apply to all</string><string name=\"todo_title\">Tasks</string></resources>".to_owned(),
+        );
+
+        let idx = build_symbol_index_from_memory(&files);
+        assert!(idx.markers.is_empty());
+        assert!(idx.thin_stubs.is_empty());
+        assert!(idx.missing_tests.is_empty());
+        assert!(idx.missing_docs.is_empty());
+        assert!(idx.oversized_files.is_empty());
     }
 }
