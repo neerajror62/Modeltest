@@ -7,6 +7,7 @@ interface TopPowerBarProps {
   engineState: 'OFF' | 'RUNNING' | 'PAUSED';
   onAction: (action: PowerAction) => Promise<void>;
   selfImprovementEnabled?: boolean;
+  selfImprovementRunning?: boolean;
   onToggleSelfImprovement?: () => void;
 }
 
@@ -14,6 +15,7 @@ export function TopPowerBar({
   engineState,
   onAction,
   selfImprovementEnabled = false,
+  selfImprovementRunning = false,
   onToggleSelfImprovement,
 }: TopPowerBarProps) {
   const [busy, setBusy] = useState<PowerAction | null>(null);
@@ -117,12 +119,15 @@ export function TopPowerBar({
             : 'Self-Improve is OFF — click to turn ON'
         }
         onClick={() => onToggleSelfImprovement?.()}
-        className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors border ${
+        className={`flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors border ${
           selfImprovementEnabled
             ? 'border-emerald-600/50 bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30'
             : 'border-zinc-700/80 bg-zinc-800/70 text-zinc-400 hover:bg-zinc-700/70 hover:text-zinc-200'
         }`}
       >
+        {selfImprovementEnabled && selfImprovementRunning && (
+          <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-sky-400" aria-hidden="true" />
+        )}
         Self-Improve: {selfImprovementEnabled ? 'ON' : 'OFF'}
       </button>
     </div>

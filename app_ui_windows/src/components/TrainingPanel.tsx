@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import {
+  deduplicateWorkflowSteps,
   hostBridge,
   type RepoFileSnippet,
   type WebWorkflowEntry,
@@ -775,18 +776,23 @@ export function TrainingPanel({
                       </span>
                     </div>
                   )}
-                  {((entry.repoWorkflow.executionFlow?.length ?? 0) > 0 ||
-                    (entry.repoWorkflow.pipelineStages?.length ?? 0) > 0) && (
-                    <div>
-                      <span className="font-semibold text-zinc-200">How it works:</span>{' '}
-                      <span className="text-zinc-400">
-                        {((entry.repoWorkflow.executionFlow?.length ?? 0) > 0
-                          ? entry.repoWorkflow.executionFlow!
-                          : entry.repoWorkflow.pipelineStages
-                        ).join(' -> ')}
-                      </span>
-                    </div>
-                  )}
+                  {(() => {
+                    const rawFlow =
+                      (entry.repoWorkflow.executionFlow?.length ?? 0) > 0
+                        ? entry.repoWorkflow.executionFlow!
+                        : entry.repoWorkflow.pipelineStages;
+                    const cleanFlow = deduplicateWorkflowSteps(rawFlow, {
+                      excludePurpose: entry.repoWorkflow.purpose,
+                      maxSteps: 6,
+                    });
+                    if (cleanFlow.length === 0) return null;
+                    return (
+                      <div>
+                        <span className="font-semibold text-zinc-200">How it works:</span>{' '}
+                        <span className="text-zinc-400">{cleanFlow.join(' -> ')}</span>
+                      </div>
+                    );
+                  })()}
                   {(entry.repoWorkflow.dependencyEdges?.length ?? 0) > 0 && (
                     <div className="truncate text-zinc-500">
                       Edges: {entry.repoWorkflow.dependencyEdges.slice(0, 2).join('; ')}

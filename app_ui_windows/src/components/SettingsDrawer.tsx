@@ -96,7 +96,7 @@ export function SettingsDrawer({ open, onClose, snapshot, onUpdate, onFeedback, 
         <PluginsPanel plugins={snapshot.plugins}
           onToggle={(id, enabled) => void apply(hostBridge.togglePlugin(id, enabled), 'Plugin updated.')} />
         <TrainingPanel open={open} onFeedback={onFeedback} />
-        <SelfImprovementPanel open={open} onFeedback={onFeedback} />
+        <SelfImprovementPanel open={open} engineState={snapshot.engine_state} onFeedback={onFeedback} />
       </div>
     </dialog>
   );

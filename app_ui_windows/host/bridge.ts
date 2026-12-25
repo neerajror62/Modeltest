@@ -1,5 +1,36 @@
 /** Desktop workbench contract over embedded Tauri IPC with web fallback. */
-import { invokeWebHost } from './webHostStub';
+import {
+  STACK_ARCHITECTURE_TAGS,
+  deduplicateWorkflowSteps,
+  extractStackArchitectureTags,
+  extractWorkspaceStackTags,
+  type CompactWorkflowGraph,
+  type InternalMemoryMatch,
+  type MemoryMatchClassification,
+  type StackArchitectureTag,
+  type ThinkingTrace,
+  type ThinkingTraceStep,
+  type ThinkingTraceStepKey,
+  type WorkflowMatchSummary,
+} from '../src/state/selfImprovementReasoning';
+
+export {
+  STACK_ARCHITECTURE_TAGS,
+  deduplicateWorkflowSteps,
+  extractStackArchitectureTags,
+  extractWorkspaceStackTags,
+};
+
+export type {
+  CompactWorkflowGraph,
+  InternalMemoryMatch,
+  MemoryMatchClassification,
+  StackArchitectureTag,
+  ThinkingTrace,
+  ThinkingTraceStep,
+  ThinkingTraceStepKey,
+  WorkflowMatchSummary,
+};
 
 export interface WorkspaceSummary {
   id: string;
@@ -63,9 +94,14 @@ export interface ExportManifest {
 
 type DesktopInvoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
-export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+async function callWebHost<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const { invokeWebHost } = await import('./webHostStub');
+  return invokeWebHost<T>(command, args);
+}
+
+export async function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const invoke = (window as Window & { __TAURI__?: { core?: { invoke: DesktopInvoke } } }).__TAURI__?.core?.invoke;
-  return invoke ? invoke<T>(command, args) : invokeWebHost<T>(command, args);
+  return invoke ? invoke<T>(command, args) : callWebHost<T>(command, args);
 }
 
 export type DesktopEntry = Omit<FileTreeNode, 'type' | 'children'> & {
@@ -282,6 +318,8 @@ export interface RepoWorkflowSummary {
   filesAnalyzed: number;
   fileTree?: string[];
   fileSnapshots?: RepoFileSnapshot[];
+  workflowGraph?: CompactWorkflowGraph | null;
+  workflowGraphs?: CompactWorkflowGraph[];
 }
 
 export interface RepoFileSnippet {
@@ -908,31 +946,43 @@ export function extractRepoWorkflowSummary(
     .slice(0, 6)
     .map(([lang, count]) => `${lang} (${count})`);
 
-  const { purpose: readmePurpose, readmeHeadings } = extractReadmePurposeAndHeadings(limited);
-  const purpose =
-    readmePurpose ||
-    (entrypoints.length > 0 || workspaceModules.length > 0
-      ? `${stackLanguages[0]?.split(' ')[0] ?? 'Source'} project organized around ${(workspaceModules.slice(0, 3).join(', ') || entrypoints[0] || 'core modules')}.`
-      : '');
+  const { purpose: rawReadmePurpose, readmeHeadings } = extractReadmePurposeAndHeadings(limited);
 
-  const executionFlow: string[] = [];
+  const rawExecutionFlow: string[] = [];
   if (entrypoints.length > 0) {
-    pushUniqueCapped(executionFlow, `entry (${entrypoints[0]})`, 6);
+    pushUniqueCapped(rawExecutionFlow, `entry (${entrypoints[0]})`, 6);
   }
   for (const stage of pipelineStages) {
-    pushUniqueCapped(executionFlow, stage, 6);
+    pushUniqueCapped(rawExecutionFlow, stage, 6);
   }
-  if (executionFlow.length < 3 && dependencyEdges.length > 0) {
+  if (rawExecutionFlow.length < 3 && dependencyEdges.length > 0) {
     for (const edge of dependencyEdges.slice(0, 3)) {
       const cleanEdge = edge.replace(/\s*\([^)]+\)\s*$/, '').trim();
-      pushUniqueCapped(executionFlow, cleanEdge, 6);
+      pushUniqueCapped(rawExecutionFlow, cleanEdge, 6);
     }
   }
-  if (executionFlow.length < 3 && readmeHeadings.length > 0) {
+  if (rawExecutionFlow.length < 3 && readmeHeadings.length > 0) {
     for (const h of readmeHeadings.slice(0, 4)) {
-      pushUniqueCapped(executionFlow, h, 6);
+      pushUniqueCapped(rawExecutionFlow, h, 6);
     }
   }
+  const executionFlow = deduplicateWorkflowSteps(rawExecutionFlow, { maxSteps: 6 });
+
+  const flowChainText = executionFlow.join(' -> ').toLowerCase();
+  const stageChainText = pipelineStages.join(' -> ').toLowerCase();
+  const cleanReadmePurpose = rawReadmePurpose.trim();
+  const readmeLower = cleanReadmePurpose.toLowerCase();
+  const readmeRepeatsChain =
+    Boolean(cleanReadmePurpose) &&
+    (readmeLower.startsWith('how it works:') ||
+      (flowChainText.length > 0 && readmeLower.includes(flowChainText)) ||
+      (stageChainText.length > 0 && readmeLower.includes(stageChainText)));
+
+  const fallbackPurpose =
+    entrypoints.length > 0 || workspaceModules.length > 0
+      ? `${stackLanguages[0]?.split(' ')[0] ?? 'Source'} project organized around ${(workspaceModules.slice(0, 3).join(', ') || entrypoints[0] || 'core modules')}.`
+      : '';
+  const purpose = (!readmeRepeatsChain && cleanReadmePurpose) || fallbackPurpose;
 
   const headings: string[] = [];
   if (purpose) headings.push(`Purpose: ${purpose}`);
@@ -957,6 +1007,29 @@ export function extractRepoWorkflowSummary(
     : limited.map((f) => f.path.replace(/\\/g, '/').replace(/^\/+/, ''))
   ).slice(0, MAX_FILE_TREE_PATHS);
 
+  const flowSteps = deduplicateWorkflowSteps(
+    pipelineStages.length > 0 ? pipelineStages : executionFlow,
+    { excludePurpose: purpose, maxSteps: 4 },
+  );
+  const workflowGraph: CompactWorkflowGraph | null =
+    entrypoints.length > 0 || workspaceModules.length > 0 || dependencyEdges.length > 0
+      ? {
+          entrypoint: entrypoints[0] ?? fileTree[0] ?? '',
+          key_modules: workspaceModules.slice(0, 10),
+          edges: dependencyEdges.slice(0, 10),
+          flow_steps: flowSteps,
+        }
+      : null;
+  const workflowGraphs: CompactWorkflowGraph[] = entrypoints.slice(0, 4).map((ep) => ({
+    entrypoint: ep,
+    key_modules: workspaceModules.slice(0, 6),
+    edges: dependencyEdges.filter((e) => e.startsWith(`${ep} ->`)).slice(0, 6),
+    flow_steps: flowSteps,
+  }));
+  if (workflowGraphs.length === 0 && workflowGraph) {
+    workflowGraphs.push(workflowGraph);
+  }
+
   return {
     repoWorkflow: {
       purpose,
@@ -971,6 +1044,8 @@ export function extractRepoWorkflowSummary(
       filesAnalyzed: limited.length,
       fileTree,
       fileSnapshots,
+      workflowGraph,
+      workflowGraphs,
     },
     headings,
     workflowSteps,
@@ -2702,8 +2777,9 @@ export function formatLearnedWorkflowDetail(
           : `Entry Point & Modules: ${combined}`,
       );
     }
-    const flow =
+    const rawFlow =
       (rw.executionFlow?.length ?? 0) > 0 ? rw.executionFlow! : rw.pipelineStages;
+    const flow = deduplicateWorkflowSteps(rawFlow, { excludePurpose: rw.purpose, maxSteps: 6 });
     if (flow.length > 0) {
       lines.push(
         locale === 'hindi'
@@ -3079,17 +3155,31 @@ export interface ProposedImprovement {
   line: number | null;
   rationale: string;
   suggested_patch: string;
+  draft_diff?: string | null;
+  memory_classification?: MemoryMatchClassification | null;
   score: number;
   status: ProposalStatus;
   source: string;
   created_at_ms: number;
 }
 
+export type SelfImprovementRunStatus = 'idle' | 'running' | 'paused' | 'completed';
+
 export interface SelfImprovementsState {
   schema_version: number;
   weights_frozen: boolean;
   self_improvement_enabled: boolean;
   last_audit_at_ms: number | null;
+  run_status?: SelfImprovementRunStatus;
+  progress_percent?: number;
+  stage_label?: string;
+  last_run_summary?: string | null;
+  target_workflow?: string | null;
+  workflow_match_summary?: WorkflowMatchSummary | null;
+  workflow_graph?: CompactWorkflowGraph | null;
+  workflow_graphs?: CompactWorkflowGraph[];
+  memory_matches?: InternalMemoryMatch[];
+  thinking_trace?: ThinkingTrace | null;
   corrections: CorrectionLesson[];
   proposals: ProposedImprovement[];
 }
@@ -3273,38 +3363,38 @@ export const hostBridge = {
     invokeDesktop<BatchReviewStatus>('resolve_batch_review', { revision, apply, dirtyPaths }),
 
   getSelfLearningStatus: (prompt = 'self learning status') =>
-    invokeWebHost<SelfLearningStatusReply>('self_learning_status', { prompt }),
+    callWebHost<SelfLearningStatusReply>('self_learning_status', { prompt }),
   recordTypoCorrection: (typo: string, canonical: string, confirmed = true) =>
-    invokeWebHost<SelfLearningSummary>('record_typo_correction', { typo, canonical, confirmed }),
+    callWebHost<SelfLearningSummary>('record_typo_correction', { typo, canonical, confirmed }),
   recordRejectedIntent: (promptPattern: string, wrongIntent: string, preferredIntent: string) =>
-    invokeWebHost<SelfLearningSummary>('record_rejected_intent', {
+    callWebHost<SelfLearningSummary>('record_rejected_intent', {
       promptPattern,
       wrongIntent,
       preferredIntent,
     }),
   recordDiffDecision: (decision: DiffFeedbackDecision, scope: string) =>
-    invokeWebHost<SelfLearningSummary>('record_diff_decision', { decision, scope }),
+    callWebHost<SelfLearningSummary>('record_diff_decision', { decision, scope }),
   recordBaselineRegression: (metricName: string, detailNote: string) =>
-    invokeWebHost<SelfLearningSummary>('record_baseline_regression', { metricName, detailNote }),
+    callWebHost<SelfLearningSummary>('record_baseline_regression', { metricName, detailNote }),
 
   getSelfImprovementEnabled: () =>
-    invokeWebHost<boolean>('get_self_improvement_enabled'),
+    callWebHost<boolean>('get_self_improvement_enabled'),
   setSelfImprovementEnabled: (enabled: boolean) =>
-    invokeWebHost<SelfImprovementsState>('set_self_improvement_enabled', { enabled }),
+    callWebHost<SelfImprovementsState>('set_self_improvement_enabled', { enabled }),
   getSelfImprovementsState: () =>
-    invokeWebHost<SelfImprovementsState>('get_self_improvements_state'),
+    callWebHost<SelfImprovementsState>('get_self_improvements_state'),
   runSelfImprovementCheck: () =>
-    invokeWebHost<SelfImprovementsState>('run_self_improvement_check'),
+    callWebHost<SelfImprovementsState>('run_self_improvement_check'),
   recordSelfCorrection: (promptPattern: string, wrongIntent: string, expectedIntent: string) =>
-    invokeWebHost<SelfImprovementsState>('record_self_correction', {
+    callWebHost<SelfImprovementsState>('record_self_correction', {
       promptPattern,
       wrongIntent,
       expectedIntent,
     }),
   applySelfImprovementProposal: (proposalId: string) =>
-    invokeWebHost<SelfImprovementsState>('apply_self_improvement_proposal', { proposalId }),
+    callWebHost<SelfImprovementsState>('apply_self_improvement_proposal', { proposalId }),
   dismissSelfImprovementProposal: (proposalId: string) =>
-    invokeWebHost<SelfImprovementsState>('dismiss_self_improvement_proposal', { proposalId }),
+    callWebHost<SelfImprovementsState>('dismiss_self_improvement_proposal', { proposalId }),
 
   getTrainingInternetEnabled: () =>
     invokeDesktop<boolean>('get_training_internet_enabled'),

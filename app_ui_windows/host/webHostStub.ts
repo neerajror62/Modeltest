@@ -9,6 +9,7 @@ import defaultRestrictedOverrideRaw from '../../local_paths/workspaces/default_w
 import type {
   BatchReviewStatus,
   BatchReviewSummary,
+  CompactWorkflowGraph,
   DesktopEntry,
   DiffFeedbackDecision,
   DiffLine,
@@ -16,6 +17,7 @@ import type {
   FileDiff,
   FileTreeNode,
   HostSnapshot,
+  InternalMemoryMatch,
   PluginSummary,
   ProjectScanReport,
   ProposedImprovement,
@@ -24,6 +26,8 @@ import type {
   SelfImprovementsState,
   SelfLearningSummary,
   ShortTermTurn,
+  ThinkingTrace,
+  WorkflowMatchSummary,
   RepoFileSnippet,
   WebWorkflowActionReply,
   WebWorkflowEntry,
@@ -105,6 +109,11 @@ import {
   type ReplyLocale,
   type WorkbenchIntentKind,
 } from '../src/state/projectCheckIntent';
+import {
+  deduplicateWorkflowSteps,
+  formatConciseThinkingSummaryForChat,
+  runBoundedThinkingPass,
+} from '../src/state/selfImprovementReasoning';
 
 const STORAGE_KEY = 'winengine_web_host_state_v1';
 const WEB_WORKFLOWS_STORAGE_KEY = 'winengine_web_workflows_v1';
@@ -178,6 +187,25 @@ function normalizeWebWorkflowEntry(raw: unknown): WebWorkflowEntry | null {
       });
       if (fileSnapshots.length >= MAX_FILE_SNAPSHOTS) break;
     }
+    const sanitizeCompactGraph = (raw: unknown): CompactWorkflowGraph | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const g = raw as Record<string, unknown>;
+      return {
+        entrypoint: typeof g.entrypoint === 'string' ? g.entrypoint : '',
+        key_modules: asStringArray(g.key_modules),
+        edges: asStringArray(g.edges),
+        flow_steps: asStringArray(g.flow_steps),
+      };
+    };
+    const workflowGraph = sanitizeCompactGraph(rw.workflowGraph);
+    const workflowGraphs = Array.isArray(rw.workflowGraphs)
+      ? rw.workflowGraphs
+          .map(sanitizeCompactGraph)
+          .filter((g): g is CompactWorkflowGraph => g !== null)
+          .slice(0, 6)
+      : workflowGraph
+        ? [workflowGraph]
+        : [];
     repoWorkflow = {
       purpose: typeof rw.purpose === 'string' ? rw.purpose : undefined,
       stackLanguages: asStringArray(rw.stackLanguages),
@@ -193,6 +221,8 @@ function normalizeWebWorkflowEntry(raw: unknown): WebWorkflowEntry | null {
         : 0,
       fileTree: asStringArray(rw.fileTree).slice(0, MAX_FILE_TREE_PATHS),
       fileSnapshots,
+      workflowGraph,
+      workflowGraphs,
     };
   }
 
@@ -475,8 +505,9 @@ function matchWebWorkflowsNote(prompt: string): string | null {
       if (rw.workspaceModules.length > 0) {
         bits.push(`Modules: ${rw.workspaceModules.slice(0, 3).join(', ')}`);
       }
-      const flow =
+      const rawFlow =
         (rw.executionFlow?.length ?? 0) > 0 ? rw.executionFlow! : rw.pipelineStages;
+      const flow = deduplicateWorkflowSteps(rawFlow, { excludePurpose: rw.purpose, maxSteps: 5 });
       if (flow.length > 0) {
         bits.push(`How it works: ${flow.join(' -> ')}`);
       }
@@ -2527,10 +2558,18 @@ function handleSetEnginePower(action: string): { ok: boolean; message?: string; 
     engineState = 'OFF';
     usedRamMb = 0;
     pendingBatch = null;
+    if (postCorrectionTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(postCorrectionTimer);
+      postCorrectionTimer = null;
+    }
     ok = true;
   } else if (action === 'PAUSE') {
     if (engineState === 'RUNNING') {
       engineState = 'PAUSED';
+      if (postCorrectionTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(postCorrectionTimer);
+        postCorrectionTimer = null;
+      }
       ok = true;
     }
   } else if (action === 'RESUME') {
@@ -3094,11 +3133,15 @@ async function handleChatMessage(
       nextState !== null &&
       nextState.proposals.filter((p) => p.status === 'pending').length > beforePendingCount;
     rememberTurn('correction', relActive);
-    const reply = addedNew && newProposal
+    const thinkingSummary = enabled
+      ? formatConciseThinkingSummaryForChat(nextState?.thinking_trace, nextState?.workflow_match_summary)
+      : null;
+    const baseReply = addedNew && newProposal
       ? `Understood — no files were changed. Recorded a correction lesson and queued a proposal for your review: "${newProposal.title}".`
       : enabled
         ? 'Understood — no files were changed. Recorded your correction locally for future intent review.'
         : 'Understood — no files were changed. Tell me what you would like explained or changed instead (Self-Improve is OFF, so nothing was recorded).';
+    const reply = thinkingSummary ? `${baseReply}\n\n${thinkingSummary}` : baseReply;
     return { ok: true, reply, affectedFiles: [], hasDiff: false };
   }
 
@@ -3219,9 +3262,20 @@ async function handleChatMessage(
     }
     const docsNote = matchWebWorkflowsNote(trimmed);
     const baseReply = formatAdvisorReply({ prompt: trimmed, report, mode });
+    let finalReply = docsNote ? `${baseReply}\n\n${docsNote}` : baseReply;
+    if (mode === 'improve' && loadSelfImprovementEnabled()) {
+      const siState = loadSelfImprovementsState();
+      const summary = formatConciseThinkingSummaryForChat(
+        siState.thinking_trace,
+        siState.workflow_match_summary,
+      );
+      if (summary) {
+        finalReply = `${finalReply}\n\n${summary}`;
+      }
+    }
     return {
       ok: true,
-      reply: docsNote ? `${baseReply}\n\n${docsNote}` : baseReply,
+      reply: finalReply,
       affectedFiles: affected,
       hasDiff: false,
     };
@@ -3311,13 +3365,24 @@ async function handleChatMessage(
     const base = runClassifiedWorkbenchAction('self_audit');
     const siOn = loadSelfImprovementEnabled();
     rememberTurn('self_audit');
+    let reply = `${base.reply}\n- Self-Improve toggle: ${
+      siOn
+        ? 'ON (proposals require user Apply/Dismiss)'
+        : 'OFF (no background passes or auto-proposals)'
+    }.`;
+    if (siOn) {
+      const siState = runSelfImprovementAuditInBrowser();
+      const thinkingSummary = formatConciseThinkingSummaryForChat(
+        siState.thinking_trace,
+        siState.workflow_match_summary,
+      );
+      if (thinkingSummary) {
+        reply = `${reply}\n\n${thinkingSummary}`;
+      }
+    }
     return {
       ...base,
-      reply: `${base.reply}\n- Self-Improve toggle: ${
-        siOn
-          ? 'ON (proposals require user Apply/Dismiss)'
-          : 'OFF (no background passes or auto-proposals)'
-      }.`,
+      reply,
     };
   }
 
@@ -4011,7 +4076,6 @@ const SELF_IMPROVEMENT_ENABLED_KEY = 'winengine_self_improvement_enabled_v1';
 const SELF_IMPROVEMENTS_STATE_KEY = 'winengine_self_improvements_v1';
 const MAX_SELF_PROPOSALS = 32;
 const MAX_SELF_CORRECTIONS = 48;
-const MAX_SELF_AUDIT_LINES = 500;
 const MAX_SHORT_TERM_TURNS = 5;
 const shortTermTurns: ShortTermTurn[] = [];
 
@@ -4021,6 +4085,16 @@ function defaultSelfImprovementsState(enabled = false): SelfImprovementsState {
     weights_frozen: true,
     self_improvement_enabled: enabled,
     last_audit_at_ms: null,
+    run_status: enabled ? 'idle' : 'paused',
+    progress_percent: 0,
+    stage_label: '',
+    last_run_summary: null,
+    target_workflow: null,
+    workflow_match_summary: null,
+    workflow_graph: null,
+    workflow_graphs: [],
+    memory_matches: [],
+    thinking_trace: null,
     corrections: [],
     proposals: [],
   };
@@ -4045,11 +4119,33 @@ function loadSelfImprovementsState(): SelfImprovementsState {
     if (!parsed || parsed.weights_frozen === false) {
       return defaultSelfImprovementsState(false);
     }
+    const lastAudit = typeof parsed.last_audit_at_ms === 'number' ? parsed.last_audit_at_ms : null;
+    const rawStatus = parsed.run_status;
+    const runStatus = !enabled
+      ? 'paused'
+      : rawStatus === 'running' || rawStatus === 'completed' || rawStatus === 'idle' || rawStatus === 'paused'
+        ? rawStatus
+        : lastAudit !== null
+          ? 'completed'
+          : 'idle';
     return {
       schema_version: 1,
       weights_frozen: true,
       self_improvement_enabled: enabled,
-      last_audit_at_ms: typeof parsed.last_audit_at_ms === 'number' ? parsed.last_audit_at_ms : null,
+      last_audit_at_ms: lastAudit,
+      run_status: runStatus,
+      progress_percent: typeof parsed.progress_percent === 'number' ? parsed.progress_percent : (runStatus === 'completed' ? 100 : 0),
+      stage_label: typeof parsed.stage_label === 'string' ? parsed.stage_label : '',
+      last_run_summary: typeof parsed.last_run_summary === 'string' ? parsed.last_run_summary : null,
+      target_workflow: typeof parsed.target_workflow === 'string' ? parsed.target_workflow : null,
+      workflow_match_summary:
+        parsed.workflow_match_summary && typeof parsed.workflow_match_summary === 'object'
+          ? (parsed.workflow_match_summary as WorkflowMatchSummary)
+          : null,
+      workflow_graph: parsed.workflow_graph && typeof parsed.workflow_graph === 'object' ? (parsed.workflow_graph as CompactWorkflowGraph) : null,
+      workflow_graphs: Array.isArray(parsed.workflow_graphs) ? (parsed.workflow_graphs as CompactWorkflowGraph[]).slice(0, 6) : [],
+      memory_matches: Array.isArray(parsed.memory_matches) ? (parsed.memory_matches as InternalMemoryMatch[]).slice(0, 8) : [],
+      thinking_trace: parsed.thinking_trace && typeof parsed.thinking_trace === 'object' ? (parsed.thinking_trace as ThinkingTrace) : null,
       corrections: Array.isArray(parsed.corrections) ? parsed.corrections.slice(0, MAX_SELF_CORRECTIONS) : [],
       proposals: Array.isArray(parsed.proposals) ? parsed.proposals.slice(0, MAX_SELF_PROPOSALS) : [],
     };
@@ -4062,6 +4158,8 @@ function saveSelfImprovementsState(state: SelfImprovementsState): SelfImprovemen
   const safe: SelfImprovementsState = {
     ...state,
     weights_frozen: true,
+    workflow_graphs: (state.workflow_graphs ?? []).slice(0, 6),
+    memory_matches: (state.memory_matches ?? []).slice(0, 8),
     corrections: state.corrections.slice(0, MAX_SELF_CORRECTIONS),
     proposals: state.proposals.slice(0, MAX_SELF_PROPOSALS),
   };
@@ -4083,9 +4181,19 @@ function saveSelfImprovementsState(state: SelfImprovementsState): SelfImprovemen
 
 function setSelfImprovementEnabledInBrowser(enabled: boolean): SelfImprovementsState {
   const current = loadSelfImprovementsState();
+  const isEnabled = Boolean(enabled);
+  if (!isEnabled && postCorrectionTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(postCorrectionTimer);
+    postCorrectionTimer = null;
+  }
   return saveSelfImprovementsState({
     ...current,
-    self_improvement_enabled: Boolean(enabled),
+    self_improvement_enabled: isEnabled,
+    run_status: isEnabled ? (current.last_audit_at_ms !== null ? 'completed' : 'idle') : 'paused',
+    progress_percent: isEnabled ? (current.last_audit_at_ms !== null ? 100 : 0) : 0,
+    stage_label: isEnabled && current.last_audit_at_ms !== null
+      ? 'Synthesize Gated Action: proposals ready (gated behind Apply / Dismiss)'
+      : '',
   });
 }
 
@@ -4096,6 +4204,8 @@ function upsertSelfProposal(state: SelfImprovementsState, incoming: ProposedImpr
     existing.score = Math.max(existing.score, incoming.score);
     existing.rationale = incoming.rationale;
     existing.suggested_patch = incoming.suggested_patch;
+    existing.draft_diff = incoming.draft_diff ?? existing.draft_diff ?? null;
+    existing.memory_classification = incoming.memory_classification ?? existing.memory_classification ?? null;
     existing.line = incoming.line;
     return;
   }
@@ -4104,27 +4214,6 @@ function upsertSelfProposal(state: SelfImprovementsState, incoming: ProposedImpr
   if (state.proposals.length > MAX_SELF_PROPOSALS) {
     state.proposals.length = MAX_SELF_PROPOSALS;
   }
-}
-
-function isAuditEligibleCodePath(rel: string): boolean {
-  const lower = rel.replaceAll('\\', '/').toLowerCase();
-  for (const skip of ['.github/', 'target/', 'node_modules/', '.git/', 'build/', 'dist/', 'res/drawable/', 'res/layout/', 'res/values']) {
-    if (lower.startsWith(skip) || lower.includes(`/${skip}`)) return false;
-  }
-  if (lower.endsWith('.xml')) return false;
-  return lower.endsWith('.rs') || lower.endsWith('.ts') || lower.endsWith('.tsx');
-}
-
-function hasRealTodoComment(line: string): boolean {
-  const trimmed = line.trim();
-  if (trimmed.includes('todo!()') || trimmed.includes('unimplemented!()')) return true;
-  const slashIdx = trimmed.indexOf('//');
-  const blockIdx = trimmed.indexOf('/*');
-  const commentPart =
-    slashIdx >= 0 ? trimmed.slice(slashIdx + 2) : blockIdx >= 0 ? trimmed.slice(blockIdx + 2) : '';
-  if (!commentPart) return false;
-  const upper = commentPart.toUpperCase();
-  return upper.includes('TODO') || upper.includes('FIXME') || upper.includes('XXX');
 }
 
 function shortHashHex(text: string): string {
@@ -4136,117 +4225,88 @@ function shortHashHex(text: string): string {
   return h.toString(16).padStart(8, '0');
 }
 
+function collectAllowedWorkspaceFilesMap(): {
+  ws: WorkspaceSummary;
+  filesMap: Record<string, string>;
+} {
+  const ws = activeWorkspace();
+  const files = activeFiles();
+  const prefix = `local_paths/workspaces/${ws.id}/`;
+  const filesMap: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(files)) {
+    if (checkPathAllowed(`${prefix}${rel}`)) {
+      filesMap[rel] = content;
+    }
+  }
+  return { ws, filesMap };
+}
+
 function runSelfImprovementAuditInBrowser(): SelfImprovementsState {
   const state = loadSelfImprovementsState();
-  if (!state.self_improvement_enabled) {
+  if (!state.self_improvement_enabled || engineState === 'PAUSED') {
+    return saveSelfImprovementsState({
+      ...state,
+      run_status: 'paused',
+      progress_percent: 0,
+      stage_label: '',
+    });
+  }
+  const beforePendingIds = new Set(state.proposals.filter((p) => p.status === 'pending').map((p) => p.id));
+  const now = Date.now();
+  const { ws, filesMap } = collectAllowedWorkspaceFilesMap();
+
+  const workspaceStackTags =
+    ws.id === 'default_ws' || ws.platform === 'windows'
+      ? ['rust', 'tauri', 'ipc', 'webview', 'desktop']
+      : [];
+
+  const passResult = runBoundedThinkingPass({
+    enabled: state.self_improvement_enabled,
+    paused: false,
+    filesMap,
+    workspaceId: ws.id,
+    workspaceName: ws.name || ws.id,
+    webWorkflows: loadWebWorkflowEntries(),
+    existingProposals: state.proposals,
+    corrections: state.corrections,
+    learnedHints: learnedState.ranked_hints,
+    workspaceStackTags,
+    now,
+  });
+
+  if (passResult.stopped) {
     return state;
   }
-  const now = Date.now();
-  const files = activeFiles();
-  const ws = activeWorkspace();
-  const prefix = `local_paths/workspaces/${ws.id}/`;
-  const routingFiles: string[] = [];
 
-  for (const [rel, content] of Object.entries(files)) {
-    if (!checkPathAllowed(`${prefix}${rel}`) || !isAuditEligibleCodePath(rel)) continue;
-    const lines = content.replace(/\r\n/g, '\n').split('\n');
-    if (lines.length > MAX_SELF_AUDIT_LINES) {
-      upsertSelfProposal(state, {
-        id: `size:${shortHashHex(rel)}`,
-        kind: 'split_module',
-        title: `Split oversized file ${rel} (${lines.length} lines)`,
-        target_path: rel,
-        line: 1,
-        rationale: `${rel} exceeds the ${MAX_SELF_AUDIT_LINES}-line target; splitting cohesive helpers reduces review & compile load.`,
-        suggested_patch: `Extract cohesive helper logic from ${rel} into a sibling module and re-export public symbols.`,
-        score: 70 + Math.min(20, Math.floor((lines.length - MAX_SELF_AUDIT_LINES) / 100)),
-        status: 'pending',
-        source: 'code_audit',
-        created_at_ms: now,
-      });
-    }
-    const lowerRel = rel.toLowerCase();
-    if (lowerRel.includes('intent_router') || lowerRel.includes('projectcheckintent')) {
-      routingFiles.push(rel);
-    }
-    let todoLine: number | null = null;
-    let unwrapCount = 0;
-    for (let i = 0; i < lines.length; i++) {
-      if (todoLine === null && hasRealTodoComment(lines[i])) {
-        todoLine = i + 1;
-      }
-      if (rel.endsWith('.rs') && !lines[i].trimStart().startsWith('//') && lines[i].includes('.unwrap()')) {
-        unwrapCount++;
-      }
-    }
-    if (todoLine !== null) {
-      upsertSelfProposal(state, {
-        id: `todo:${shortHashHex(rel)}:${todoLine}`,
-        kind: 'resolve_todo',
-        title: `Resolve TODO/FIXME stub in ${rel}:${todoLine}`,
-        target_path: rel,
-        line: todoLine,
-        rationale: `Found an unfinished comment marker or stub macro at line ${todoLine} of ${rel}.`,
-        suggested_patch: `Replace the placeholder at ${rel}:${todoLine} with explicit bounded logic or error handling.`,
-        score: 64,
-        status: 'pending',
-        source: 'code_audit',
-        created_at_ms: now,
-      });
-    }
-    if (rel.endsWith('.rs') && unwrapCount >= 5) {
-      upsertSelfProposal(state, {
-        id: `unwrap:${shortHashHex(rel)}`,
-        kind: 'error_handling',
-        title: `Harden ${unwrapCount} .unwrap() call(s) in ${rel}`,
-        target_path: rel,
-        line: null,
-        rationale: `Multiple bare .unwrap() calls in ${rel} can panic on unexpected workspace input.`,
-        suggested_patch: 'Replace bare .unwrap() calls on external inputs with `?` or safe fallbacks.',
-        score: 68,
-        status: 'pending',
-        source: 'code_audit',
-        created_at_ms: now,
-      });
-    }
+  for (const proposal of passResult.generatedProposals) {
+    upsertSelfProposal(state, proposal as ProposedImprovement);
   }
 
-  if (routingFiles.length >= 2) {
-    upsertSelfProposal(state, {
-      id: 'routing:parity_audit',
-      kind: 'routing_rule',
-      title: 'Keep Rust and preview intent rules in sync',
-      target_path: routingFiles[0],
-      line: null,
-      rationale: `Detected ${routingFiles.length} intent-routing modules (${routingFiles.join(', ')}); parity checks reduce mismatched Hinglish/English routing.`,
-      suggested_patch: 'Share regression test prompts across Rust intent_router tests and preview routing.',
-      score: 60,
-      status: 'pending',
-      source: 'code_audit',
-      created_at_ms: now,
-    });
+  const afterPendingIds = new Set(state.proposals.filter((p) => p.status === 'pending').map((p) => p.id));
+  let newProposals = 0;
+  for (const id of afterPendingIds) {
+    if (!beforePendingIds.has(id)) newProposals++;
   }
-
-  // If the small starter workspace has zero code issues, add a helpful non-destructive audit note
-  if (state.proposals.filter((p) => p.status === 'pending').length === 0) {
-    upsertSelfProposal(state, {
-      id: `audit:clean:${shortHashHex(ws.id)}`,
-      kind: 'routing_rule',
-      title: `No oversized modules or TODO stubs found in ${ws.name || ws.id}`,
-      target_path: 'local_paths/rom_cache/learned_patterns.json',
-      line: null,
-      rationale: 'Checked eligible .rs, .ts, and .tsx files (skipping .github/, XML/drawables, build/, node_modules/).',
-      suggested_patch: 'Continue recording corrections when Self-Improve is ON to surface targeted rule updates.',
-      score: 50,
-      status: 'pending',
-      source: 'code_audit',
-      created_at_ms: now,
-    });
-  }
+  const reviewedCount = state.proposals.filter((p) => p.status !== 'pending').length;
+  const summary =
+    `${newProposals} new proposal${newProposals === 1 ? '' : 's'}` +
+    (reviewedCount > 0 ? ` · Reviewed: ${reviewedCount}` : '');
 
   state.last_audit_at_ms = now;
+  state.target_workflow = passResult.targetWorkflow;
+  state.workflow_match_summary = passResult.workflowMatchSummary;
+  state.workflow_graph = passResult.workflowGraph;
+  state.workflow_graphs = passResult.workflowGraphs;
+  state.memory_matches = passResult.memoryMatches;
+  state.thinking_trace = passResult.thinkingTrace;
+  state.run_status = 'completed';
+  state.progress_percent = 100;
+  state.stage_label = 'Synthesize Gated Action: proposals ready (gated behind Apply / Dismiss)';
+  state.last_run_summary = summary;
   return saveSelfImprovementsState(state);
 }
+
+let postCorrectionTimer: number | null = null;
 
 function recordSelfCorrectionInBrowser(
   promptPattern: string,
@@ -4254,7 +4314,7 @@ function recordSelfCorrectionInBrowser(
   expectedIntent: string,
 ): SelfImprovementsState {
   const state = loadSelfImprovementsState();
-  if (!state.self_improvement_enabled) {
+  if (!state.self_improvement_enabled || engineState === 'PAUSED') {
     return state;
   }
   const pattern = promptPattern.trim().replace(/\s+/g, ' ').slice(0, 120).toLowerCase();
@@ -4262,6 +4322,7 @@ function recordSelfCorrectionInBrowser(
   const expected = expectedIntent.trim().slice(0, 48);
   if (!pattern || !wrong || !expected) return state;
 
+  const beforePendingIds = new Set(state.proposals.filter((p) => p.status === 'pending').map((p) => p.id));
   const now = Date.now();
   const existing = state.corrections.find(
     (c) => c.prompt_pattern === pattern && c.wrong_intent === wrong && c.expected_intent === expected,
@@ -4291,6 +4352,8 @@ function recordSelfCorrectionInBrowser(
       line: null,
       rationale: `Recorded ${count} user correction(s) steering "${pattern}" away from ${wrong}.`,
       suggested_patch: `Add rejected-intent guard: pattern="${pattern}", block=${wrong}, prefer=${expected}.`,
+      draft_diff: `--- a/local_paths/rom_cache/learned_patterns.json\n+++ b/local_paths/rom_cache/learned_patterns.json\n+  // Guard: pattern="${pattern}" block=${wrong} -> prefer=${expected}`,
+      memory_classification: 'matched_existing',
       score: 85 + Math.min(5, count) * 3,
       status: 'pending',
       source: 'correction_loop',
@@ -4298,7 +4361,80 @@ function recordSelfCorrectionInBrowser(
     });
   }
 
-  return saveSelfImprovementsState(state);
+  const { ws, filesMap } = collectAllowedWorkspaceFilesMap();
+  const workspaceStackTags =
+    ws.id === 'default_ws' || ws.platform === 'windows'
+      ? ['rust', 'tauri', 'ipc', 'webview', 'desktop']
+      : [];
+  const passResult = runBoundedThinkingPass({
+    enabled: state.self_improvement_enabled,
+    paused: false,
+    filesMap,
+    workspaceId: ws.id,
+    workspaceName: ws.name || ws.id,
+    webWorkflows: loadWebWorkflowEntries(),
+    existingProposals: state.proposals,
+    corrections: state.corrections,
+    learnedHints: learnedState.ranked_hints,
+    workspaceStackTags,
+    now,
+  });
+
+  if (!passResult.stopped) {
+    state.target_workflow = passResult.targetWorkflow;
+    state.workflow_match_summary = passResult.workflowMatchSummary;
+    state.workflow_graph = passResult.workflowGraph;
+    state.workflow_graphs = passResult.workflowGraphs;
+    state.memory_matches = passResult.memoryMatches;
+    state.thinking_trace = passResult.thinkingTrace;
+  }
+
+  let newProposals = 0;
+  for (const p of state.proposals) {
+    if (p.status === 'pending' && !beforePendingIds.has(p.id)) newProposals++;
+  }
+  const reviewedCount = state.proposals.filter((p) => p.status !== 'pending').length;
+  const finalSummary =
+    `${newProposals} new proposal${newProposals === 1 ? '' : 's'}` +
+    (reviewedCount > 0 ? ` · Reviewed: ${reviewedCount}` : '');
+
+  state.last_audit_at_ms = now;
+  state.run_status = 'running';
+  state.progress_percent = 50;
+  state.stage_label = 'Check Internal Memory: querying local workflows...';
+  state.last_run_summary = finalSummary;
+  const runningState = saveSelfImprovementsState(state);
+
+  if (typeof window !== 'undefined') {
+    if (postCorrectionTimer !== null) {
+      window.clearTimeout(postCorrectionTimer);
+    }
+    postCorrectionTimer = window.setTimeout(() => {
+      const mid = loadSelfImprovementsState();
+      if (!mid.self_improvement_enabled || engineState === 'PAUSED') return;
+      saveSelfImprovementsState({
+        ...mid,
+        run_status: 'running',
+        progress_percent: 75,
+        stage_label: 'Reason About Self-Transfer: evaluating workflow gains...',
+      });
+      postCorrectionTimer = window.setTimeout(() => {
+        postCorrectionTimer = null;
+        const latest = loadSelfImprovementsState();
+        if (!latest.self_improvement_enabled || engineState === 'PAUSED') return;
+        saveSelfImprovementsState({
+          ...latest,
+          last_audit_at_ms: Date.now(),
+          run_status: 'completed',
+          progress_percent: 100,
+          stage_label: 'Synthesize Gated Action: proposals ready (gated behind Apply / Dismiss)',
+          last_run_summary: finalSummary,
+        });
+      }, 280);
+    }, 260);
+  }
+
+  return runningState;
 }
 
 function applySelfImprovementProposalInBrowser(proposalId: string): SelfImprovementsState {
@@ -4324,6 +4460,8 @@ function applySelfImprovementProposalInBrowser(proposalId: string): SelfImprovem
   }
 
   prop.status = 'applied';
+  const reviewedCount = state.proposals.filter((p) => p.status !== 'pending').length;
+  state.last_run_summary = `0 new proposals · Reviewed: ${reviewedCount}`;
   return saveSelfImprovementsState(state);
 }
 
@@ -4332,6 +4470,8 @@ function dismissSelfImprovementProposalInBrowser(proposalId: string): SelfImprov
   const prop = state.proposals.find((p) => p.id === proposalId);
   if (!prop) return state;
   prop.status = 'dismissed';
+  const reviewedCount = state.proposals.filter((p) => p.status !== 'pending').length;
+  state.last_run_summary = `0 new proposals · Reviewed: ${reviewedCount}`;
   return saveSelfImprovementsState(state);
 }
 

@@ -85,6 +85,18 @@ pub struct RepoFileSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CompactWorkflowGraph {
+    #[serde(default)]
+    pub entrypoint: String,
+    #[serde(default)]
+    pub key_modules: Vec<String>,
+    #[serde(default)]
+    pub edges: Vec<String>,
+    #[serde(default)]
+    pub flow_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoWorkflowSummary {
     #[serde(default)]
@@ -103,6 +115,10 @@ pub struct RepoWorkflowSummary {
     pub file_tree: Vec<String>,
     #[serde(default)]
     pub file_snapshots: Vec<RepoFileSnapshot>,
+    #[serde(default)]
+    pub workflow_graph: Option<CompactWorkflowGraph>,
+    #[serde(default)]
+    pub workflow_graphs: Vec<CompactWorkflowGraph>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1781,7 +1797,46 @@ pub fn extract_repo_workflow_summary_with_tree(
         .collect();
 
     let (readme_purpose, readme_headings) = extract_readme_purpose_and_headings(files);
-    let purpose = if !readme_purpose.is_empty() {
+
+    let mut raw_execution_flow = Vec::new();
+    if !entrypoints.is_empty() {
+        push_unique_capped(
+            &mut raw_execution_flow,
+            format!("entry ({})", entrypoints[0]),
+            6,
+        );
+    }
+    for stage in &stages {
+        push_unique_capped(&mut raw_execution_flow, stage.clone(), 6);
+    }
+    if raw_execution_flow.len() < 3 && !edges.is_empty() {
+        for edge in edges.iter().take(3) {
+            let clean_edge = edge
+                .split(" (")
+                .next()
+                .unwrap_or(edge.as_str())
+                .trim()
+                .to_owned();
+            push_unique_capped(&mut raw_execution_flow, clean_edge, 6);
+        }
+    }
+    if raw_execution_flow.len() < 3 && !readme_headings.is_empty() {
+        for h in readme_headings.iter().take(4) {
+            push_unique_capped(&mut raw_execution_flow, h.clone(), 6);
+        }
+    }
+    let execution_flow =
+        crate::self_improvement::deduplicate_workflow_steps(&raw_execution_flow, None, 6);
+
+    let flow_chain_lower = execution_flow.join(" -> ").to_ascii_lowercase();
+    let stage_chain_lower = stages.join(" -> ").to_ascii_lowercase();
+    let readme_lower = readme_purpose.trim().to_ascii_lowercase();
+    let readme_repeats_chain = !readme_purpose.is_empty()
+        && (readme_lower.starts_with("how it works:")
+            || (!flow_chain_lower.is_empty() && readme_lower.contains(&flow_chain_lower))
+            || (!stage_chain_lower.is_empty() && readme_lower.contains(&stage_chain_lower)));
+
+    let purpose = if !readme_purpose.is_empty() && !readme_repeats_chain {
         readme_purpose
     } else if !entrypoints.is_empty() || !modules.is_empty() {
         let lead_stack = stack_languages
@@ -1797,34 +1852,6 @@ pub fn extract_repo_workflow_summary_with_tree(
     } else {
         String::new()
     };
-
-    let mut execution_flow = Vec::new();
-    if !entrypoints.is_empty() {
-        push_unique_capped(
-            &mut execution_flow,
-            format!("entry ({})", entrypoints[0]),
-            6,
-        );
-    }
-    for stage in &stages {
-        push_unique_capped(&mut execution_flow, stage.clone(), 6);
-    }
-    if execution_flow.len() < 3 && !edges.is_empty() {
-        for edge in edges.iter().take(3) {
-            let clean_edge = edge
-                .split(" (")
-                .next()
-                .unwrap_or(edge.as_str())
-                .trim()
-                .to_owned();
-            push_unique_capped(&mut execution_flow, clean_edge, 6);
-        }
-    }
-    if execution_flow.len() < 3 && !readme_headings.is_empty() {
-        for h in readme_headings.iter().take(4) {
-            push_unique_capped(&mut execution_flow, h.clone(), 6);
-        }
-    }
 
     let mut headings = Vec::new();
     if !purpose.is_empty() {
@@ -1902,6 +1929,50 @@ pub fn extract_repo_workflow_summary_with_tree(
         files_analyzed: files.len().min(MAX_REPO_FILES),
         file_tree,
         file_snapshots,
+        workflow_graph: (!entrypoints.is_empty() || !modules.is_empty() || !edges.is_empty())
+            .then(|| CompactWorkflowGraph {
+                entrypoint: entrypoints
+                    .first()
+                    .cloned()
+                    .or_else(|| file_tree.first().cloned())
+                    .unwrap_or_default(),
+                key_modules: modules.iter().take(10).cloned().collect(),
+                edges: edges.iter().take(12).cloned().collect(),
+                flow_steps: if execution_flow.is_empty() {
+                    vec![
+                        "input".to_owned(),
+                        "router/parser".to_owned(),
+                        "core engine".to_owned(),
+                        "cache/UI".to_owned(),
+                    ]
+                } else {
+                    execution_flow.iter().take(6).cloned().collect()
+                },
+            }),
+        workflow_graphs: entrypoints
+            .iter()
+            .take(4)
+            .map(|ep| CompactWorkflowGraph {
+                entrypoint: ep.clone(),
+                key_modules: modules.iter().take(6).cloned().collect(),
+                edges: edges
+                    .iter()
+                    .filter(|e| e.starts_with(ep.as_str()))
+                    .take(8)
+                    .cloned()
+                    .collect(),
+                flow_steps: if execution_flow.is_empty() {
+                    vec![
+                        "input".to_owned(),
+                        "router/parser".to_owned(),
+                        "core engine".to_owned(),
+                        "cache/UI".to_owned(),
+                    ]
+                } else {
+                    execution_flow.iter().take(6).cloned().collect()
+                },
+            })
+            .collect(),
     };
     (summary, headings, workflow_steps, api_terms)
 }
@@ -4513,13 +4584,18 @@ pub fn format_matching_workflows_note(entries: &[&WebWorkflowEntry]) -> Option<S
                         .join(", ")
                 ));
             }
-            let flow = if !rw.execution_flow.is_empty() {
+            let raw_flow = if !rw.execution_flow.is_empty() {
                 &rw.execution_flow
             } else {
                 &rw.pipeline_stages
             };
-            if !flow.is_empty() {
-                bits.push(format!("How it works: {}", flow.join(" -> ")));
+            let clean_flow = crate::self_improvement::deduplicate_workflow_steps(
+                raw_flow,
+                Some(&rw.purpose),
+                5,
+            );
+            if !clean_flow.is_empty() {
+                bits.push(format!("How it works: {}", clean_flow.join(" -> ")));
             }
             if bits.is_empty() && !rw.stack_languages.is_empty() {
                 bits.push(format!(
@@ -4726,6 +4802,9 @@ mod tests {
         assert!(summary.dependency_edges.iter().any(|e| e.contains("JNI")));
         assert!(summary.public_symbols.iter().any(|s| s.contains("decode_frame")));
         assert_eq!(summary.markers.len(), 1);
+        let graph = summary.workflow_graph.as_ref().expect("compact workflow graph");
+        assert!(!graph.flow_steps.is_empty());
+        assert!(!graph.edges.is_empty());
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

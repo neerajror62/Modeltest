@@ -31,8 +31,9 @@ use crate::repo_graph::{
     format_repo_graph_summary, inspect_code_contents,
 };
 use crate::self_improvement::{
-    format_self_learning_status_with_docs, load_self_improvement_enabled,
-    record_correction_lesson, LearnedPatternsStore,
+    format_concise_thinking_summary, format_self_learning_status_with_docs,
+    load_self_improvement_enabled, record_correction_lesson, LearnedPatternsStore,
+    SelfImprovementsStore,
 };
 use crate::symbol_index::{build_symbol_index, build_symbol_index_from_memory};
 use crate::web_workflow_trainer::{
@@ -1847,7 +1848,8 @@ pub fn handle_chat_turn(
         let mut store = LearnedPatternsStore::load_or_default(guard, workspace_root);
         store.ingest_baseline_store_if_present(guard, workspace_root);
         let web_store = WebWorkflowStore::load_or_default(guard, workspace_root);
-        let si_enabled = load_self_improvement_enabled(guard, workspace_root);
+        let si_store = SelfImprovementsStore::load_or_default(guard, workspace_root);
+        let si_enabled = si_store.self_improvement_enabled;
         let mut reply = format_self_learning_status_with_docs(
             &store,
             locale,
@@ -1857,6 +1859,12 @@ pub fn handle_chat_turn(
             "\n- Self-Improve toggle: {}.",
             if si_enabled { "ON (proposals require user Apply/Dismiss)" } else { "OFF (no background passes or auto-proposals)" }
         ));
+        if si_enabled {
+            if let Some(thinking_summary) = format_concise_thinking_summary(&si_store) {
+                reply.push_str("\n\n");
+                reply.push_str(&thinking_summary);
+            }
+        }
         return ChatTurnResponse {
             ok: true,
             reply: sanitize_assistant_reply(&reply),
@@ -1879,7 +1887,7 @@ pub fn handle_chat_turn(
         } else {
             None
         };
-        let reply = if let Some(prop) = recorded {
+        let mut reply = if let Some(prop) = recorded {
             format!(
                 "Understood — no files were changed. Recorded a correction lesson and queued a proposal for your review: \"{}\".",
                 prop.title
@@ -1889,6 +1897,13 @@ pub fn handle_chat_turn(
         } else {
             "Understood — no files were changed. Tell me what you'd like explained or done instead (Self-Improve is OFF, so nothing was recorded).".to_owned()
         };
+        if si_enabled {
+            let si_store = SelfImprovementsStore::load_or_default(guard, workspace_root);
+            if let Some(thinking_summary) = format_concise_thinking_summary(&si_store) {
+                reply.push_str("\n\n");
+                reply.push_str(&thinking_summary);
+            }
+        }
         return ChatTurnResponse {
             ok: true,
             reply: sanitize_assistant_reply(&reply),

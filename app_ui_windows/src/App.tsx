@@ -57,6 +57,16 @@ export function App() {
     weights_frozen: true,
     self_improvement_enabled: false,
     last_audit_at_ms: null,
+    run_status: 'paused',
+    progress_percent: 0,
+    stage_label: '',
+    last_run_summary: null,
+    target_workflow: null,
+    workflow_match_summary: null,
+    workflow_graph: null,
+    workflow_graphs: [],
+    memory_matches: [],
+    thinking_trace: null,
     corrections: [],
     proposals: [],
   }));
@@ -267,6 +277,7 @@ export function App() {
           <TopPowerBar
             engineState={snapshot.engine_state}
             selfImprovementEnabled={selfImproveState.self_improvement_enabled}
+            selfImprovementRunning={selfImproveState.run_status === 'running'}
             onToggleSelfImprovement={() => {
               const next = !selfImproveState.self_improvement_enabled;
               void hostBridge.setSelfImprovementEnabled(next).then((updated) => {
