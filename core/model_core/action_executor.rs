@@ -21,14 +21,27 @@ use crate::folder_workflow_scanner::{
 };
 use crate::grammar_guard::GrammarPolicy;
 use crate::hindi_locale::{detect_locale, ReplyLocale};
-use crate::improvement_advisor::{build_advisor_report, format_advisor_reply, AdvisorMode};
+use crate::improvement_advisor::{
+    build_advisor_report, format_advisor_reply_with_workflows, AdvisorMode,
+};
 use crate::intent_router::{validate_target_path, IntentContext, UserIntent};
 use crate::lang_rulebook::{describe_file_role, language_for_file, LanguageRulebook};
 use crate::language_detector::detect_language_spec;
 use crate::path_guard::{normalize_key, PathGuard};
 use crate::redactor::redact_text;
-use crate::repo_graph::{build_repo_graph, format_repo_graph_summary};
+use crate::repo_graph::{
+    build_repo_graph, format_code_contents_summary, format_repo_graph_summary,
+    inspect_code_contents,
+};
+use crate::self_improvement::{
+    format_self_learning_status_with_docs, record_compile_scan_feedback, LearnedPatternsStore,
+};
 use crate::symbol_index::build_symbol_index;
+use crate::web_workflow_trainer::{
+    format_code_logic_explanation, format_learned_workflow_detail, format_matching_workflows_note,
+    is_code_logic_query, WebWorkflowStore, MAX_REPO_FILE_BYTES,
+};
+const MAX_SCAFFOLD_FILES: usize = 6;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path};
@@ -499,6 +512,509 @@ fn execute_create_file(
     })
 }
 
+fn sanitize_scaffold_rel_path(raw: &str) -> Option<String> {
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches('/');
+    if stripped.is_empty() || stripped.contains('\0') {
+        return None;
+    }
+    let path = Path::new(stripped);
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_str()?;
+                let lower = seg.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    ".env" | ".git" | "restricted_paths.json" | "local_paths" | "node_modules" | "target"
+                ) {
+                    return None;
+                }
+                parts.push(seg.to_owned());
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn extract_mirror_repo_hint(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    for raw_tok in trimmed.split_whitespace() {
+        let clean = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'' | '(' | ')' | '`'));
+        if clean.contains('/') && !clean.contains("..") && !clean.starts_with('/') && !clean.ends_with('/') {
+            let parts: Vec<&str> = clean.split('/').collect();
+            if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                let first_lower = parts[0].to_ascii_lowercase();
+                if !matches!(first_lower.as_str(), "folder" | "file" | "code" | "http:" | "https:") {
+                    return clean.to_owned();
+                }
+            }
+        }
+    }
+    let tokens: Vec<&str> = trimmed
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'' | '(' | ')' | '`')))
+        .collect();
+    for i in 0..tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if (low == "name" || low == "named" || low == "from" || low == "mirror") && i + 1 < tokens.len() {
+            let next = tokens[i + 1];
+            let next_low = next.to_ascii_lowercase();
+            if next.len() >= 2
+                && !matches!(
+                    next_low.as_str(),
+                    "repo" | "repository" | "github" | "the" | "same" | "here" | "and" | "folder" | "files"
+                )
+            {
+                return next.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn pick_primary_mirror_entrypoint(created: &[String], entrypoints: &[String]) -> Option<usize> {
+    if created.is_empty() {
+        return None;
+    }
+    for ep in entrypoints {
+        let ep_norm = ep.replace('\\', "/");
+        if let Some(pos) = created.iter().position(|c| c.eq_ignore_ascii_case(&ep_norm)) {
+            return Some(pos);
+        }
+    }
+    const PREFERRED: &[&str] = &[
+        "mainactivity.kt",
+        "mainactivity.java",
+        "main.kt",
+        "main.rs",
+        "lib.rs",
+        "app.tsx",
+        "main.tsx",
+        "main.ts",
+        "index.tsx",
+        "index.ts",
+        "index.js",
+        "main.py",
+        "main.go",
+        "main.cpp",
+        "main.c",
+        "androidmanifest.xml",
+        "readme.md",
+    ];
+    for pref in PREFERRED {
+        if let Some(pos) = created.iter().position(|c| {
+            let fname = c.rsplit('/').next().unwrap_or(c.as_str());
+            fname.eq_ignore_ascii_case(pref)
+        }) {
+            return Some(pos);
+        }
+    }
+    created.iter().position(|c| {
+        let lower = c.to_ascii_lowercase();
+        [".kt", ".java", ".rs", ".tsx", ".ts", ".js", ".py", ".go", ".cpp", ".c", ".xml"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    }).or(Some(0))
+}
+
+fn format_missing_paths_note(missing: &[String]) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = missing.iter().take(12).map(|s| s.as_str()).collect();
+    let extra = missing.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!(
+            " Not fetched / missing ({}): {}, +{extra} more.",
+            missing.len(),
+            shown.join(", ")
+        )
+    } else {
+        format!(
+            " Not fetched / missing ({}): {}.",
+            missing.len(),
+            shown.join(", ")
+        )
+    }
+}
+
+fn execute_mirror_learned_repo(
+    ctx: &ActionExecutionContext<'_>,
+    query: &str,
+) -> Result<ExecutedAction, String> {
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let hint = extract_mirror_repo_hint(query);
+    let matched = web_store.match_for_prompt(&hint, 1);
+    let matched = if matched.is_empty() && hint != query {
+        web_store.match_for_prompt(query, 1)
+    } else {
+        matched
+    };
+    let Some(entry) = matched.first().copied() else {
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: "No matching learned repository was found in local Training data. Index it first via Settings -> Training (Learn Workflow).".to_owned(),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    };
+
+    let Some(ref rw) = entry.repo_workflow else {
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: format!(
+                    "\"{}\" has no cached repository file snapshots yet. Re-index it via Settings -> Training (Learn Workflow) to mirror its real folders and code.",
+                    entry.title
+                ),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    };
+
+    if rw.file_snapshots.is_empty() {
+        let missing_note = format_missing_paths_note(&rw.file_tree);
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: format!(
+                    "\"{}\" has no cached source file contents to mirror (generic boilerplate was not substituted). Re-index it via Settings -> Training.{missing_note}",
+                    entry.title
+                ),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    }
+
+    let ws_root = managed_workspace(ctx.guard, ctx.root, ctx.workspace)
+        .map_err(|_| "Active workspace is unavailable.".to_owned())?;
+    let backups_check = ctx.guard.check_path("local_paths/backups");
+    if !backups_check.allowed {
+        return Err("Backup storage is unavailable.".to_owned());
+    }
+    let gate = BackupGate::new(ctx.root.join("local_paths/backups"));
+
+    let mut created = Vec::new();
+    let mut updated = Vec::new();
+    let mut skipped = 0usize;
+    let mut affected = Vec::new();
+    let mut diffs = Vec::new();
+    let mut modified_contents = Vec::new();
+    let mut written_paths_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_lines = 0usize;
+
+    for snap in &rw.file_snapshots {
+        let Some(safe_rel) = sanitize_scaffold_rel_path(&snap.path) else {
+            skipped += 1;
+            continue;
+        };
+        let raw_body = if !snap.content.trim().is_empty() {
+            snap.content.as_str()
+        } else if !snap.code_excerpt.trim().is_empty() {
+            snap.code_excerpt.as_str()
+        } else {
+            skipped += 1;
+            continue;
+        };
+        let mut content = raw_body.to_owned();
+        if content.len() > MAX_REPO_FILE_BYTES {
+            let mut end = MAX_REPO_FILE_BYTES;
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            content.truncate(end);
+        }
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        if is_dirty(&safe_rel, ctx.workspace, ctx.dirty_files) {
+            skipped += 1;
+            continue;
+        }
+        let full_workspace_rel = format!("local_paths/workspaces/{}/{safe_rel}", ctx.workspace);
+        if !ctx.guard.check_path(&full_workspace_rel).allowed {
+            skipped += 1;
+            continue;
+        }
+        let abs_target = ws_root.join(&safe_rel);
+        let existed = abs_target.exists();
+        let before = if existed {
+            std::fs::read_to_string(&abs_target).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if existed && before == content {
+            written_paths_lower.insert(safe_rel.to_ascii_lowercase());
+            skipped += 1;
+            continue;
+        }
+        if gate
+            .mutate_with_gate(ctx.guard, &full_workspace_rel, &content, true)
+            .is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        let diff = build_diff(&full_workspace_rel, None, &before, &content);
+        total_lines += diff.additions;
+        diffs.push(diff);
+        modified_contents.push((full_workspace_rel, before, content));
+        written_paths_lower.insert(safe_rel.to_ascii_lowercase());
+        if existed {
+            updated.push(safe_rel.clone());
+        } else {
+            created.push(safe_rel.clone());
+        }
+        affected.push(safe_rel);
+    }
+
+    let missing_paths: Vec<String> = rw
+        .file_tree
+        .iter()
+        .filter(|p| {
+            let norm = p.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+            !written_paths_lower.contains(&norm)
+        })
+        .cloned()
+        .collect();
+    let missing_note = format_missing_paths_note(&missing_paths);
+
+    if affected.is_empty() {
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: format!(
+                    "Mirrored {} check: 0 new changes ({skipped} skipped/unchanged).{missing_note}",
+                    entry.title
+                ),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    }
+
+    if let Some(ep_idx) = pick_primary_mirror_entrypoint(&affected, &rw.entrypoints) {
+        if ep_idx > 0 {
+            let primary = affected.remove(ep_idx);
+            affected.insert(0, primary);
+        }
+    }
+
+    let preview_list: Vec<&str> = affected.iter().take(10).map(|s| s.as_str()).collect();
+    let extra_created = affected.len().saturating_sub(preview_list.len());
+    let file_summary = if extra_created > 0 {
+        format!("{}, +{extra_created} more", preview_list.join(", "))
+    } else {
+        preview_list.join(", ")
+    };
+
+    let reply = format!(
+        "Mirrored {} from {}: {} created, {} updated (backup saved), {} skipped (+{} line{}): {}.{missing_note}",
+        affected.len(),
+        entry.title,
+        created.len(),
+        updated.len(),
+        skipped,
+        total_lines,
+        if total_lines == 1 { "" } else { "s" },
+        file_summary
+    );
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
+            has_diff: true,
+        },
+        diffs,
+        modified_contents,
+        pending_batch: None,
+    })
+}
+
+fn execute_create_from_learned_repo(
+    ctx: &ActionExecutionContext<'_>,
+    query: &str,
+) -> Result<ExecutedAction, String> {
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let matched = web_store.match_for_prompt(query, 1);
+    let Some(entry) = matched.first().copied() else {
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: "No matching learned repository was found in local Training data. Index it first via Settings -> Training, or specify an explicit filename (for example: create notes.txt).".to_owned(),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    };
+
+    let ws_root = managed_workspace(ctx.guard, ctx.root, ctx.workspace)
+        .map_err(|_| "Active workspace is unavailable.".to_owned())?;
+    let backups_check = ctx.guard.check_path("local_paths/backups");
+    if !backups_check.allowed {
+        return Err("Backup storage is unavailable.".to_owned());
+    }
+    let gate = BackupGate::new(ctx.root.join("local_paths/backups"));
+
+    // Build bounded (rel_path, content) candidates from stored per-file snapshots first,
+    // falling back to clean starter files inferred from entrypoints / workspace modules.
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(ref rw) = entry.repo_workflow {
+        for snap in rw.file_snapshots.iter().take(MAX_SCAFFOLD_FILES) {
+            if let Some(safe_rel) = sanitize_scaffold_rel_path(&snap.path) {
+                let raw_src = if !snap.content.trim().is_empty() {
+                    snap.content.as_str()
+                } else {
+                    snap.code_excerpt.as_str()
+                };
+                let body = if raw_src.trim().is_empty() {
+                    synthesize_new_file_content(&safe_rel, &entry.title, &snap.language)
+                } else {
+                    let mut bounded = raw_src.to_owned();
+                    if bounded.len() > MAX_REPO_FILE_BYTES {
+                        let mut end = MAX_REPO_FILE_BYTES;
+                        while end > 0 && !bounded.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        bounded.truncate(end);
+                    }
+                    if !bounded.ends_with('\n') {
+                        bounded.push('\n');
+                    }
+                    bounded
+                };
+                if !candidates.iter().any(|(p, _)| p == &safe_rel) {
+                    candidates.push((safe_rel, body));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for ep in rw.entrypoints.iter().take(MAX_SCAFFOLD_FILES) {
+                if let Some(safe_rel) = sanitize_scaffold_rel_path(ep) {
+                    if !candidates.iter().any(|(p, _)| p == &safe_rel) {
+                        let body = synthesize_new_file_content(&safe_rel, &entry.title, ctx.active_lang);
+                        candidates.push((safe_rel, body));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for module in rw.workspace_modules.iter().take(MAX_SCAFFOLD_FILES) {
+                let raw = format!("{module}/mod.rs");
+                if let Some(safe_rel) = sanitize_scaffold_rel_path(&raw) {
+                    if !candidates.iter().any(|(p, _)| p == &safe_rel) {
+                        let body = synthesize_new_file_content(&safe_rel, &entry.title, "rust");
+                        candidates.push((safe_rel, body));
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let slug: String = entry
+            .title
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(24)
+            .collect();
+        let fallback_name = if slug.is_empty() {
+            "learned_workflow.md".to_owned()
+        } else {
+            format!("{}_notes.md", slug.to_ascii_lowercase())
+        };
+        let body = format!(
+            "# {}\n\nSource: {}\n\n{}\n",
+            entry.title, entry.url, entry.summary
+        );
+        candidates.push((fallback_name, body));
+    }
+
+    let mut affected = Vec::new();
+    let mut diffs = Vec::new();
+    let mut modified_contents = Vec::new();
+    let mut total_lines = 0usize;
+
+    for (rel_path, content) in candidates.into_iter().take(MAX_SCAFFOLD_FILES) {
+        if is_dirty(&rel_path, ctx.workspace, ctx.dirty_files) {
+            continue;
+        }
+        if ensure_creatable_target(ctx.guard, ctx.root, &ws_root, &rel_path).is_err() {
+            continue;
+        }
+        let full_workspace_rel = format!("local_paths/workspaces/{}/{rel_path}", ctx.workspace);
+        if gate
+            .mutate_with_gate(ctx.guard, &full_workspace_rel, &content, true)
+            .is_err()
+        {
+            continue;
+        }
+        let diff = build_diff(&full_workspace_rel, None, "", &content);
+        total_lines += diff.additions;
+        diffs.push(diff);
+        modified_contents.push((full_workspace_rel, String::new(), content));
+        affected.push(rel_path);
+    }
+
+    if affected.is_empty() {
+        return Ok(ExecutedAction {
+            result: ActionResult {
+                reply: format!(
+                    "Matching files from {} already exist or are blocked in the active workspace.",
+                    entry.title
+                ),
+                affected_files: Vec::new(),
+                has_diff: false,
+            },
+            diffs: Vec::new(),
+            modified_contents: Vec::new(),
+            pending_batch: None,
+        });
+    }
+
+    let reply = format!(
+        "Created {} file{} from {} (+{} line{}): {}.",
+        affected.len(),
+        if affected.len() == 1 { "" } else { "s" },
+        entry.title,
+        total_lines,
+        if total_lines == 1 { "" } else { "s" },
+        affected.join(", ")
+    );
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: affected,
+            has_diff: true,
+        },
+        diffs,
+        modified_contents,
+        pending_batch: None,
+    })
+}
+
 fn execute_edit_single_file(
     ctx: &ActionExecutionContext<'_>,
     rel_path: &str,
@@ -860,7 +1376,7 @@ fn execute_check_summary(
         }
     };
 
-    let reply = match locale {
+    let mut reply = match locale {
         ReplyLocale::HindiDevanagari => {
             let active_str = active_part
                 .as_deref()
@@ -904,6 +1420,21 @@ fn execute_check_summary(
             )
         }
     };
+
+    if let Ok(code_report) = inspect_code_contents(
+        ctx.guard,
+        ctx.root,
+        ctx.workspace,
+        ctx.active_file,
+        original_prompt,
+        6,
+    ) {
+        let code_summary = format_code_contents_summary(&code_report, locale);
+        if !code_summary.is_empty() {
+            reply.push_str("\n\n");
+            reply.push_str(&code_summary);
+        }
+    }
 
     Ok(ExecutedAction {
         result: ActionResult {
@@ -1277,7 +1808,7 @@ fn execute_learn_workflow(
         purpose.subsystems.join("; ")
     };
 
-    let reply = match locale {
+    let mut reply = match locale {
         ReplyLocale::HindiDevanagari => format!(
             "{purpose_lead}\n- मुख्य हिस्से: {subsystems_text}\n- डेटा प्रवाह: {}\n- मुख्य फ़ोल्डर: {dirs_text}\n- भाषाएँ ({total_files} फ़ाइलें): {langs_text}\n- मैनिफ़ेस्ट: {manifests_text}\n- एंट्रीपॉइंट: {entry_text}\n- बिल्ड/टेस्ट प्रवाह: {}\nअगला कदम: किसी मॉड्यूल को पढ़ने, बदलने या कंपाइल स्कैन चलाने को कहें।",
             purpose.data_flow,
@@ -1295,6 +1826,21 @@ fn execute_learn_workflow(
             flow_steps.join("; ")
         ),
     };
+
+    if let Ok(code_report) = inspect_code_contents(
+        ctx.guard,
+        ctx.root,
+        ctx.workspace,
+        ctx.active_file,
+        original_prompt,
+        6,
+    ) {
+        let code_summary = format_code_contents_summary(&code_report, locale);
+        if !code_summary.is_empty() {
+            reply.push_str("\n\n");
+            reply.push_str(&code_summary);
+        }
+    }
 
     let mut affected = Vec::new();
     for m in manifests.into_iter().chain(entrypoints.into_iter()) {
@@ -1416,10 +1962,71 @@ fn execute_compile_diagnostics(
         sections.join("\n")
     };
 
+    let top_area = report
+        .errors
+        .first()
+        .or_else(|| report.unresolved.first())
+        .map(|d| d.file_path.as_str());
+    record_compile_scan_feedback(
+        ctx.guard,
+        ctx.root,
+        report.scanned_files,
+        report.errors.len(),
+        report.unresolved.len(),
+        top_area,
+    );
+
     Ok(ExecutedAction {
         result: ActionResult {
             reply,
             affected_files: affected,
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn execute_self_audit(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+) -> Result<ExecutedAction, String> {
+    let locale = detect_locale(original_prompt);
+    let mut store = LearnedPatternsStore::load_or_default(ctx.guard, ctx.root);
+    store.ingest_baseline_store_if_present(ctx.guard, ctx.root);
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let reply = format_self_learning_status_with_docs(&store, locale, web_store.entries.len());
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: Vec::new(),
+            has_diff: false,
+        },
+        diffs: Vec::new(),
+        modified_contents: Vec::new(),
+        pending_batch: None,
+    })
+}
+
+fn execute_tech_advice(
+    ctx: &ActionExecutionContext<'_>,
+    original_prompt: &str,
+) -> Result<ExecutedAction, String> {
+    let files = collect_workspace_file_summary(ctx.guard, ctx.root, ctx.workspace);
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let matched = web_store.match_for_prompt(original_prompt, 2);
+    let doc_note = format_matching_workflows_note(&matched);
+    let reply = crate::chat_bridge::build_tech_advice_reply(
+        original_prompt,
+        Some(ctx.workspace),
+        &files,
+        doc_note.as_deref(),
+    );
+    Ok(ExecutedAction {
+        result: ActionResult {
+            reply,
+            affected_files: Vec::new(),
             has_diff: false,
         },
         diffs: Vec::new(),
@@ -1437,18 +2044,72 @@ fn execute_answer_only(ctx: &ActionExecutionContext<'_>, prompt: &str) -> Result
         ctx.active_file,
         prompt,
     )?;
+    let locale = detect_locale(prompt);
     let files = collect_workspace_file_summary(ctx.guard, ctx.root, ctx.workspace);
-    let reply = crate::chat_bridge::scoped_conversational_reply_with_workspace(
-        prompt,
-        Some(ctx.workspace),
-        ctx.active_file,
-        ctx.active_lang,
-        &files,
-    );
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let matched_docs = web_store.match_for_prompt(prompt, 2);
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut affected_files = Vec::new();
+    let reply = if let Some(first) = matched_docs.first() {
+        let primary = if is_code_logic_query(trimmed, &lower) {
+            format_code_logic_explanation(first, locale)
+        } else {
+            format_learned_workflow_detail(first, locale)
+        };
+        let mut details = vec![primary];
+        if let Some(second) = matched_docs.get(1) {
+            if let Some(note) = format_matching_workflows_note(&[*second]) {
+                details.push(note);
+            }
+        }
+        details.join("\n\n")
+    } else {
+        let mut base = crate::chat_bridge::scoped_conversational_reply_with_workspace(
+            prompt,
+            Some(ctx.workspace),
+            ctx.active_file,
+            ctx.active_lang,
+            &files,
+        );
+        if is_code_logic_query(trimmed, &lower)
+            || ctx.active_file.is_some()
+            || lower.contains("inside")
+            || lower.contains("how ")
+            || lower.contains("xml")
+            || lower.contains("kotlin")
+            || lower.contains("rust")
+            || lower.contains("function")
+            || lower.contains("class")
+            || lower.contains("symbol")
+            || lower.contains("explain")
+        {
+            if let Ok(code_report) = inspect_code_contents(
+                ctx.guard,
+                ctx.root,
+                ctx.workspace,
+                ctx.active_file,
+                prompt,
+                6,
+            ) {
+                for ex in &code_report.excerpts {
+                    if !affected_files.contains(&ex.path) && affected_files.len() < 8 {
+                        affected_files.push(ex.path.clone());
+                    }
+                }
+                let code_summary = format_code_contents_summary(&code_report, locale);
+                if !code_summary.is_empty() {
+                    base.push_str("\n\n");
+                    base.push_str(&code_summary);
+                }
+            }
+        }
+        base
+    };
     Ok(ExecutedAction {
         result: ActionResult {
             reply,
-            affected_files: Vec::new(),
+            affected_files,
             has_diff: false,
         },
         diffs: Vec::new(),
@@ -1466,7 +2127,15 @@ fn execute_improve_or_brainstorm(
     let graph = build_repo_graph(ctx.guard, ctx.root, ctx.workspace)?;
     let index = build_symbol_index(ctx.guard, ctx.root, ctx.workspace)?;
     let report = build_advisor_report(&graph, &index);
-    let reply = format_advisor_reply(&report, locale, mode);
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let matched_docs = web_store.match_for_prompt(original_prompt, 2);
+    let workflow_note = format_matching_workflows_note(&matched_docs);
+    let reply = format_advisor_reply_with_workflows(
+        &report,
+        locale,
+        mode,
+        workflow_note.as_deref(),
+    );
 
     let mut affected = Vec::new();
     for marker in &index.markers {
@@ -1507,9 +2176,72 @@ fn execute_deep_explain(
     original_prompt: &str,
 ) -> Result<ExecutedAction, String> {
     let locale = detect_locale(original_prompt);
+    let web_store = WebWorkflowStore::load_or_default(ctx.guard, ctx.root);
+    let matched_docs = web_store.match_for_prompt(original_prompt, 2);
+    let trimmed = original_prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if is_code_logic_query(trimmed, &lower) {
+        if let Some(first) = matched_docs.first() {
+            let mut details = vec![format_code_logic_explanation(first, locale)];
+            if let Some(second) = matched_docs.get(1) {
+                if let Some(note) = format_matching_workflows_note(&[*second]) {
+                    details.push(note);
+                }
+            }
+            return Ok(ExecutedAction {
+                result: ActionResult {
+                    reply: details.join("\n\n"),
+                    affected_files: Vec::new(),
+                    has_diff: false,
+                },
+                diffs: Vec::new(),
+                modified_contents: Vec::new(),
+                pending_batch: None,
+            });
+        }
+    }
+    if crate::intent_router::is_named_workflow_query(trimmed, &lower) {
+        if let Some(first) = matched_docs.first() {
+            let mut details = vec![format_learned_workflow_detail(first, locale)];
+            if let Some(second) = matched_docs.get(1) {
+                if let Some(note) = format_matching_workflows_note(&[*second]) {
+                    details.push(note);
+                }
+            }
+            return Ok(ExecutedAction {
+                result: ActionResult {
+                    reply: details.join("\n\n"),
+                    affected_files: Vec::new(),
+                    has_diff: false,
+                },
+                diffs: Vec::new(),
+                modified_contents: Vec::new(),
+                pending_batch: None,
+            });
+        }
+    }
+
     let graph = build_repo_graph(ctx.guard, ctx.root, ctx.workspace)?;
     let index = build_symbol_index(ctx.guard, ctx.root, ctx.workspace)?;
-    let reply = format_repo_graph_summary(&graph, Some(&index), locale);
+    let mut reply = format_repo_graph_summary(&graph, Some(&index), locale);
+    if let Ok(code_report) = inspect_code_contents(
+        ctx.guard,
+        ctx.root,
+        ctx.workspace,
+        ctx.active_file,
+        original_prompt,
+        6,
+    ) {
+        let code_summary = format_code_contents_summary(&code_report, locale);
+        if !code_summary.is_empty() {
+            reply.push_str("\n\n");
+            reply.push_str(&code_summary);
+        }
+    }
+    if let Some(workflow_note) = format_matching_workflows_note(&matched_docs) {
+        reply.push_str("\n\n");
+        reply.push_str(&workflow_note);
+    }
 
     let mut affected = Vec::new();
     for pkg in &graph.packages {
@@ -1546,6 +2278,8 @@ pub fn execute_intent_detailed(
         UserIntent::ReadFile(path) => execute_read_file(ctx, path),
         UserIntent::SearchCode(query) => execute_search_code(ctx, query),
         UserIntent::CreateFile { path, goal } => execute_create_file(ctx, path, goal),
+        UserIntent::CreateFromLearnedRepo { query } => execute_create_from_learned_repo(ctx, query),
+        UserIntent::MirrorLearnedRepo { query } => execute_mirror_learned_repo(ctx, query),
         UserIntent::EditSingleFile { path, instruction } => {
             execute_edit_single_file(ctx, path, instruction)
         }
@@ -1560,6 +2294,41 @@ pub fn execute_intent_detailed(
             execute_improve_or_brainstorm(ctx, original_prompt, AdvisorMode::Brainstorm)
         }
         UserIntent::DeepExplain => execute_deep_explain(ctx, original_prompt),
+        UserIntent::SelfAudit => execute_self_audit(ctx, original_prompt),
+        UserIntent::TechAdvice => execute_tech_advice(ctx, original_prompt),
+        UserIntent::Correction { instruction, .. } => {
+            Ok(ExecutedAction {
+                result: ActionResult {
+                    reply: format!(
+                        "Understood — I won't modify files for this request ({}). Tell me what you'd like explained or changed instead.",
+                        instruction.trim()
+                    ),
+                    affected_files: Vec::new(),
+                    has_diff: false,
+                },
+                diffs: Vec::new(),
+                modified_contents: Vec::new(),
+                pending_batch: None,
+            })
+        }
+        UserIntent::ResearchTopic {
+            query,
+            prefer_github,
+        } => {
+            let source_hint = if *prefer_github { "GitHub" } else { "Research & Train" };
+            Ok(ExecutedAction {
+                result: ActionResult {
+                    reply: format!(
+                        "Open Settings → Training → Research & Train to research \"{query}\" via {source_hint} (respecting the Internet for Training toggle and local notes fallback)."
+                    ),
+                    affected_files: Vec::new(),
+                    has_diff: false,
+                },
+                diffs: Vec::new(),
+                modified_contents: Vec::new(),
+                pending_batch: None,
+            })
+        }
     }
 }
 

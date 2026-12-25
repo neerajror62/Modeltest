@@ -189,6 +189,8 @@ pub mod symbol_index;
 pub mod improvement_advisor;
 #[path = "../model_core/self_improvement.rs"]
 pub mod self_improvement;
+#[path = "../model_core/web_workflow_trainer.rs"]
+pub mod web_workflow_trainer;
 
 #[path = "../batch_edit/edit_plan.rs"]
 pub mod edit_plan;

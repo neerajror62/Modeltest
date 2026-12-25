@@ -162,8 +162,31 @@ fn is_readme_base(base_lower: &str) -> bool {
 
 fn is_source_for_edges(rel_lower: &str) -> bool {
     [
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".kt", ".kts",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mts",
+        ".cts",
+        ".mjs",
+        ".cjs",
+        ".kt",
+        ".kts",
         ".java",
+        ".xml",
+        ".gradle",
+        ".gradle.kts",
+        ".py",
+        ".go",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".css",
+        ".html",
     ]
     .iter()
     .any(|ext| rel_lower.ends_with(ext))
@@ -975,6 +998,643 @@ pub fn format_repo_graph_summary(
             graph.purpose.data_flow,
         ),
     }
+}
+
+const MAX_EXCERPT_FILES: usize = 8;
+const MAX_EXCERPT_FILE_BYTES: usize = 24 * 1024;
+const MAX_EXCERPT_TOTAL_BYTES: usize = 192 * 1024;
+const MAX_EXCERPT_LINES_PER_FILE: usize = 18;
+const MAX_EXCERPT_ITEMS: usize = 8;
+
+/// Bounded per-file code facts and preview lines extracted safely from real file content.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeFileExcerpt {
+    pub path: String,
+    pub language: String,
+    pub line_count: usize,
+    pub imports: Vec<String>,
+    pub declarations: Vec<String>,
+    pub xml_ids: Vec<String>,
+    pub behaviors: Vec<String>,
+    pub excerpt_lines: Vec<String>,
+    pub is_active: bool,
+}
+
+/// Bounded report of code contents inspected across workspace or in-memory files.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeInspectionReport {
+    pub files_inspected: usize,
+    pub total_files_available: usize,
+    pub total_bytes_read: usize,
+    pub truncated: bool,
+    pub excerpts: Vec<CodeFileExcerpt>,
+}
+
+fn is_binary_or_lockfile(rel_lower: &str) -> bool {
+    let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+    if matches!(
+        base,
+        "package-lock.json"
+            | "cargo.lock"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "bun.lockb"
+            | "composer.lock"
+            | "poetry.lock"
+            | "gemfile.lock"
+    ) {
+        return true;
+    }
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz", ".mp4", ".mov",
+        ".mkv", ".avi", ".mp3", ".wav", ".ogg", ".flac", ".zip", ".tar", ".gz", ".7z", ".rar",
+        ".pdf", ".exe", ".dll", ".so", ".dylib", ".bin", ".dat", ".o", ".a", ".class", ".jar",
+        ".apk", ".aab", ".dex", ".wasm", ".ttf", ".otf", ".woff", ".woff2", ".db", ".sqlite",
+        ".gguf", ".safetensors", ".pt", ".onnx", ".bak",
+    ]
+    .iter()
+    .any(|ext| rel_lower.ends_with(ext))
+}
+
+fn is_inspectable_code_file(rel_lower: &str) -> bool {
+    if is_binary_or_lockfile(rel_lower) {
+        return false;
+    }
+    let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+    is_source_for_edges(rel_lower)
+        || matches!(
+            base,
+            "cargo.toml"
+                | "package.json"
+                | "tsconfig.json"
+                | "androidmanifest.xml"
+                | "cmakelists.txt"
+                | "pyproject.toml"
+                | "go.mod"
+                | "readme.md"
+                | "readme.txt"
+        )
+        || rel_lower.ends_with(".toml")
+        || rel_lower.ends_with(".json")
+        || rel_lower.ends_with(".md")
+}
+
+fn push_unique_str(list: &mut Vec<String>, item: String, max_len: usize) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || list.len() >= max_len {
+        return;
+    }
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        list.push(truncate_chars(trimmed, 96));
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn bounded_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn extract_ident_token(text: &str, keyword: &str) -> Option<String> {
+    let idx = text.find(keyword)?;
+    let rest = text[idx + keyword.len()..].trim_start();
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.len() >= 2 {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn extract_xml_facts(line: &str, rel_lower: &str, xml_ids: &mut Vec<String>) {
+    if rel_lower.ends_with(".xml") {
+        let trimmed = line.trim();
+        if trimmed.starts_with('<')
+            && !trimmed.starts_with("</")
+            && !trimmed.starts_with("<?")
+            && !trimmed.starts_with("<!--")
+        {
+            let tag: String = trimmed[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == ':')
+                .collect();
+            if !tag.is_empty() && tag.len() <= 48 {
+                let short_tag = tag.rsplit('.').next().unwrap_or(&tag);
+                if matches!(
+                    short_tag,
+                    "manifest"
+                        | "application"
+                        | "activity"
+                        | "service"
+                        | "receiver"
+                        | "provider"
+                        | "uses-permission"
+                        | "ConstraintLayout"
+                        | "LinearLayout"
+                        | "FrameLayout"
+                        | "RelativeLayout"
+                        | "ScrollView"
+                        | "RecyclerView"
+                        | "SurfaceView"
+                        | "TextureView"
+                        | "PlayerView"
+                        | "Button"
+                        | "ImageButton"
+                        | "TextView"
+                        | "EditText"
+                        | "SeekBar"
+                        | "ProgressBar"
+                        | "Toolbar"
+                        | "FragmentContainerView"
+                        | "ComposeView"
+                ) {
+                    push_unique_str(xml_ids, format!("<{short_tag}>"), MAX_EXCERPT_ITEMS);
+                }
+            }
+        }
+        if let Some(pos) = line.find("android:name=\"") {
+            let after = &line[pos + "android:name=\"".len()..];
+            if let Some(end) = after.find('"') {
+                let val = &after[..end];
+                if !val.is_empty() && val.len() <= 64 {
+                    push_unique_str(xml_ids, val.to_owned(), MAX_EXCERPT_ITEMS);
+                }
+            }
+        }
+        for marker in ["@+id/", "@id/"] {
+            if let Some(pos) = line.find(marker) {
+                let after = &line[pos + marker.len()..];
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    push_unique_str(xml_ids, format!("@id/{name}"), MAX_EXCERPT_ITEMS);
+                }
+            }
+        }
+        if let Some(pos) = line.find("tools:context=\"") {
+            let after = &line[pos + "tools:context=\"".len()..];
+            if let Some(end) = after.find('"') {
+                push_unique_str(xml_ids, format!("ctx:{}", &after[..end]), MAX_EXCERPT_ITEMS);
+            }
+        }
+    }
+    for prefix in ["R.id.", "R.layout."] {
+        let mut cursor = line;
+        while let Some(pos) = cursor.find(prefix) {
+            let after = &cursor[pos + prefix.len()..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                push_unique_str(xml_ids, format!("{prefix}{name}"), MAX_EXCERPT_ITEMS);
+            }
+            cursor = after;
+        }
+    }
+}
+
+fn summarize_code_excerpt(rel_path: &str, raw_content: &str, is_active: bool) -> CodeFileExcerpt {
+    let rel = rel_path.replace('\\', "/");
+    let rel_lower = rel.to_ascii_lowercase();
+    let spec = detect_language_spec(&rel);
+    let bounded = bounded_utf8(raw_content, MAX_EXCERPT_FILE_BYTES);
+    let line_count = raw_content.lines().count();
+    let mut imports = Vec::new();
+    let mut declarations = Vec::new();
+    let mut xml_ids = Vec::new();
+    let mut behaviors = Vec::new();
+    let mut excerpt_lines = Vec::new();
+
+    let lower_all = bounded.to_ascii_lowercase();
+    if lower_all.contains("setcontentview(") {
+        push_unique_str(&mut behaviors, "binds Activity UI layout".to_owned(), 4);
+    }
+    if lower_all.contains("findviewbyid") || lower_all.contains("viewbinding") || lower_all.contains("binding.") {
+        push_unique_str(&mut behaviors, "wires view references".to_owned(), 4);
+    }
+    if lower_all.contains("setonclicklistener") || lower_all.contains("onclick") {
+        push_unique_str(&mut behaviors, "handles click actions".to_owned(), 4);
+    }
+    if lower_all.contains("mediaextractor") || lower_all.contains("mediacodec") {
+        push_unique_str(&mut behaviors, "demuxes/decodes media frames".to_owned(), 4);
+    }
+    if lower_all.contains("mediamuxer") || lower_all.contains("ffmpeg") {
+        push_unique_str(&mut behaviors, "muxes/exports media".to_owned(), 4);
+    }
+    if lower_all.contains("external fun") || lower_all.contains("system.loadlibrary") || lower_all.contains("jni") {
+        push_unique_str(&mut behaviors, "bridges to native layer via JNI".to_owned(), 4);
+    }
+    if lower_all.contains("tauri::command") || lower_all.contains("invoke(") || lower_all.contains("invokedesktop") {
+        push_unique_str(&mut behaviors, "communicates over host IPC".to_owned(), 4);
+    }
+    if lower_all.contains("suspend fun") || lower_all.contains("async fn") || lower_all.contains("async function") {
+        push_unique_str(&mut behaviors, "runs async work".to_owned(), 4);
+    }
+    if lower_all.contains("intent(") || lower_all.contains("startactivity") {
+        push_unique_str(&mut behaviors, "launches Android Intents/screens".to_owned(), 4);
+    }
+
+    for raw_line in bounded.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower_line = line.to_ascii_lowercase();
+
+        extract_xml_facts(line, &rel_lower, &mut xml_ids);
+
+        if let Some(rest) = line.strip_prefix("use ") {
+            let target = rest.trim_end_matches([';', ' ']);
+            if target.contains("::") {
+                push_unique_str(&mut imports, target.to_owned(), MAX_EXCERPT_ITEMS);
+            }
+        } else if let Some(rest) = line.strip_prefix("mod ") {
+            let target = rest.trim_end_matches([';', '{', ' ']);
+            if !target.is_empty() && !target.contains(' ') {
+                push_unique_str(&mut imports, format!("mod {target}"), MAX_EXCERPT_ITEMS);
+            }
+        } else if line.starts_with("import ") {
+            let cleaned = line
+                .trim_start_matches("import ")
+                .split("from ")
+                .last()
+                .unwrap_or("")
+                .trim_matches(['"', '\'', ';', ' ']);
+            if cleaned.len() >= 2 && cleaned.len() <= 80 {
+                push_unique_str(&mut imports, cleaned.to_owned(), MAX_EXCERPT_ITEMS);
+            }
+        } else if lower_line.starts_with("#include ") {
+            push_unique_str(
+                &mut imports,
+                line["#include ".len()..].trim().to_owned(),
+                MAX_EXCERPT_ITEMS,
+            );
+        }
+
+        // Declarations across Rust / Kotlin / Java / TS / JS / Python / Go / C/C++
+        for (kw, kind) in [
+            ("class ", "class"),
+            ("interface ", "interface"),
+            ("object ", "object"),
+            ("struct ", "struct"),
+            ("enum ", "enum"),
+            ("trait ", "trait"),
+            ("fun ", "fun"),
+            ("fn ", "fn"),
+            ("function ", "function"),
+            ("func ", "func"),
+            ("def ", "def"),
+        ] {
+            if let Some(ident) = extract_ident_token(line, kw) {
+                let is_decl_pos = line.starts_with(kw)
+                    || line.contains(&format!(" {kw}"))
+                    || line.starts_with("pub ")
+                    || line.starts_with("export ")
+                    || line.starts_with("private ")
+                    || line.starts_with("internal ")
+                    || line.starts_with("override ")
+                    || line.starts_with("suspend ")
+                    || line.starts_with("async ");
+                if is_decl_pos && !matches!(ident.as_str(), "new" | "if" | "for" | "while" | "match")
+                {
+                    push_unique_str(&mut declarations, format!("{kind} {ident}"), MAX_EXCERPT_ITEMS);
+                }
+            }
+        }
+
+        if excerpt_lines.len() < MAX_EXCERPT_LINES_PER_FILE
+            && !line.starts_with("//")
+            && !line.starts_with("/*")
+            && !line.starts_with('*')
+            && line.len() >= 3
+        {
+            excerpt_lines.push(truncate_chars(line, 110));
+        }
+    }
+
+    if rel_lower.ends_with(".json") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(bounded) {
+            if let Some(obj) = val.as_object() {
+                for key in obj.keys().take(MAX_EXCERPT_ITEMS) {
+                    push_unique_str(&mut declarations, format!("key:{key}"), MAX_EXCERPT_ITEMS);
+                }
+            }
+        }
+    }
+
+    CodeFileExcerpt {
+        path: rel,
+        language: spec.language.to_owned(),
+        line_count,
+        imports,
+        declarations,
+        xml_ids,
+        behaviors,
+        excerpt_lines,
+        is_active,
+    }
+}
+
+fn file_inspection_priority(rel_lower: &str, active_lower: Option<&str>, query_tokens: &[String]) -> u8 {
+    if active_lower.is_some_and(|a| a == rel_lower || rel_lower.ends_with(a)) {
+        return 0;
+    }
+    let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+    if !query_tokens.is_empty()
+        && query_tokens
+            .iter()
+            .any(|tok| tok.len() >= 3 && (rel_lower.contains(tok) || base.contains(tok)))
+    {
+        return 1;
+    }
+    if base == "androidmanifest.xml"
+        || base.starts_with("mainactivity.")
+        || matches!(base, "main.rs" | "lib.rs" | "main.kt" | "app.tsx" | "main.tsx" | "index.ts")
+    {
+        return 2;
+    }
+    if rel_lower.contains("res/layout/") && rel_lower.ends_with(".xml") {
+        return 3;
+    }
+    if matches!(
+        base,
+        "cargo.toml" | "package.json" | "build.gradle" | "build.gradle.kts" | "cmakelists.txt"
+    ) {
+        return 4;
+    }
+    if is_source_for_edges(rel_lower) && !rel_lower.ends_with(".json") && !rel_lower.ends_with(".md") {
+        return 5;
+    }
+    if is_readme_base(base) {
+        return 6;
+    }
+    7
+}
+
+fn tokenize_prompt_for_files(prompt: &str) -> Vec<String> {
+    prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-')
+        .filter(|tok| tok.len() >= 3)
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "the" | "and" | "for" | "with" | "this" | "that" | "what" | "how" | "does"
+                    | "inside" | "file" | "files" | "code" | "project" | "workspace" | "explain"
+                    | "show" | "read" | "tell" | "about" | "work" | "works" | "from"
+            )
+        })
+        .take(12)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Reads bounded code excerpts from an in-memory map, prioritizing the active editor file
+/// and files mentioned in `prompt`.
+pub fn inspect_code_contents_from_memory(
+    files: &BTreeMap<String, String>,
+    active_file: Option<&str>,
+    prompt: &str,
+    max_files: usize,
+) -> CodeInspectionReport {
+    let cap_files = max_files.clamp(1, MAX_EXCERPT_FILES);
+    let active_lower = active_file
+        .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let query_tokens = tokenize_prompt_for_files(prompt);
+
+    let mut ranked: Vec<(u8, String, &String)> = Vec::new();
+    for (raw_path, content) in files {
+        let rel = raw_path.replace('\\', "/");
+        let rel_lower = rel.to_ascii_lowercase();
+        if !is_inspectable_code_file(&rel_lower) || content.trim().is_empty() || content.contains('\0') {
+            continue;
+        }
+        let priority = file_inspection_priority(&rel_lower, active_lower.as_deref(), &query_tokens);
+        ranked.push((priority, rel, content));
+    }
+    let total_files_available = ranked.len();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut excerpts = Vec::new();
+    let mut total_bytes_read = 0usize;
+    let mut truncated = total_files_available > cap_files;
+
+    for (priority, rel, content) in ranked.into_iter().take(cap_files) {
+        if total_bytes_read >= MAX_EXCERPT_TOTAL_BYTES {
+            truncated = true;
+            break;
+        }
+        let remaining = MAX_EXCERPT_TOTAL_BYTES - total_bytes_read;
+        let bounded_len = content.len().min(MAX_EXCERPT_FILE_BYTES).min(remaining);
+        let bounded = bounded_utf8(content, bounded_len);
+        total_bytes_read += bounded.len();
+        excerpts.push(summarize_code_excerpt(&rel, bounded, priority == 0));
+    }
+
+    CodeInspectionReport {
+        files_inspected: excerpts.len(),
+        total_files_available,
+        total_bytes_read,
+        truncated,
+        excerpts,
+    }
+}
+
+/// Bounded `PathGuard`-safe workspace code inspection helper.
+/// Reads real source/XML/manifest files (including the active open editor file) while skipping
+/// binaries, lockfiles, symlinks, and restricted paths.
+pub fn inspect_code_contents(
+    guard: &PathGuard,
+    root: &Path,
+    workspace: &str,
+    active_file: Option<&str>,
+    prompt: &str,
+    max_files: usize,
+) -> Result<CodeInspectionReport, String> {
+    let ws = managed_workspace(workspace)?;
+    let ws_prefix = format!("local_paths/workspaces/{ws}");
+    let ws_dir = root.join("local_paths").join("workspaces").join(&ws);
+    if !ws_dir.exists() {
+        return Ok(CodeInspectionReport::default());
+    }
+
+    let mut rel_paths = Vec::new();
+    let mut truncated = false;
+    walk_workspace_files(
+        guard,
+        root,
+        &ws_prefix,
+        &ws_dir,
+        0,
+        &mut rel_paths,
+        &mut truncated,
+    );
+    rel_paths.sort();
+
+    let active_clean = active_file.map(|raw| {
+        let unix = raw.trim().replace('\\', "/");
+        let strip_prefix = format!("{ws_prefix}/");
+        unix.strip_prefix(&strip_prefix).unwrap_or(&unix).to_owned()
+    });
+    let active_lower = active_clean
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let query_tokens = tokenize_prompt_for_files(prompt);
+
+    let mut ranked: Vec<(u8, String)> = rel_paths
+        .into_iter()
+        .filter(|rel| is_inspectable_code_file(&rel.to_ascii_lowercase()))
+        .map(|rel| {
+            let p = file_inspection_priority(&rel.to_ascii_lowercase(), active_lower.as_deref(), &query_tokens);
+            (p, rel)
+        })
+        .collect();
+    if let Some(ref act) = active_clean {
+        if !act.is_empty()
+            && is_project_relative(act)
+            && !is_sensitive_or_restricted_rel(guard, root, &ws_prefix, act)
+            && is_inspectable_code_file(&act.to_ascii_lowercase())
+            && !ranked.iter().any(|(_, r)| r.eq_ignore_ascii_case(act))
+        {
+            ranked.push((0, act.clone()));
+        }
+    }
+    let total_files_available = ranked.len();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let cap_files = max_files.clamp(1, MAX_EXCERPT_FILES);
+    if total_files_available > cap_files {
+        truncated = true;
+    }
+
+    let mut excerpts = Vec::new();
+    let mut total_bytes_read = 0usize;
+    for (priority, rel) in ranked.into_iter() {
+        if excerpts.len() >= cap_files || total_bytes_read >= MAX_EXCERPT_TOTAL_BYTES {
+            truncated = true;
+            break;
+        }
+        let target = ws_dir.join(&rel);
+        let Ok(canonical) = guard.validate_path(&target) else {
+            continue;
+        };
+        let remaining = MAX_EXCERPT_TOTAL_BYTES - total_bytes_read;
+        let max_len = MAX_EXCERPT_FILE_BYTES.min(remaining);
+        let Ok(raw) = read_text(&canonical, max_len) else {
+            continue;
+        };
+        if raw.trim().is_empty() || raw.contains('\0') {
+            continue;
+        }
+        total_bytes_read += raw.len();
+        excerpts.push(summarize_code_excerpt(&rel, &raw, priority == 0));
+    }
+
+    Ok(CodeInspectionReport {
+        files_inspected: excerpts.len(),
+        total_files_available,
+        total_bytes_read,
+        truncated,
+        excerpts,
+    })
+}
+
+/// Alias for bounded excerpt reads across workspace files (honoring `PathGuard`).
+pub fn read_file_excerpts(
+    guard: &PathGuard,
+    root: &Path,
+    workspace: &str,
+    active_file: Option<&str>,
+    prompt: &str,
+    max_files: usize,
+) -> Result<Vec<CodeFileExcerpt>, String> {
+    Ok(inspect_code_contents(guard, root, workspace, active_file, prompt, max_files)?.excerpts)
+}
+
+/// Formats inspected real code facts (classes, functions, imports, XML IDs, behavior notes)
+/// without falling back to bare extension counts.
+pub fn format_code_contents_summary(report: &CodeInspectionReport, locale: ReplyLocale) -> String {
+    if report.excerpts.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    lines.push(match locale {
+        ReplyLocale::HindiDevanagari => format!(
+            "वास्तविक कोड निरीक्षण ({} फ़ाइलें पढ़ी गईं):",
+            report.files_inspected
+        ),
+        ReplyLocale::Hinglish => format!(
+            "Actual code highlights ({} file{} inspected):",
+            report.files_inspected,
+            if report.files_inspected == 1 { "" } else { "s" }
+        ),
+        ReplyLocale::English => format!(
+            "Code highlights ({} file{} inspected):",
+            report.files_inspected,
+            if report.files_inspected == 1 { "" } else { "s" }
+        ),
+    });
+
+    for ex in report.excerpts.iter().take(MAX_EXCERPT_FILES) {
+        let active_tag = if ex.is_active { " [active]" } else { "" };
+        lines.push(format!(
+            "- {} [{}, {} lines]{active_tag}",
+            ex.path, ex.language, ex.line_count
+        ));
+        if !ex.declarations.is_empty() {
+            lines.push(format!(
+                "  Symbols: {}",
+                ex.declarations.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !ex.xml_ids.is_empty() {
+            lines.push(format!(
+                "  XML/IDs: {}",
+                ex.xml_ids.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !ex.imports.is_empty() {
+            lines.push(format!(
+                "  Imports: {}",
+                ex.imports.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !ex.behaviors.is_empty() {
+            lines.push(format!("  Logic: {}", ex.behaviors.join("; ")));
+        }
+        if ex.declarations.is_empty() && ex.xml_ids.is_empty() && ex.behaviors.is_empty() {
+            if let Some(first) = ex.excerpt_lines.first() {
+                lines.push(format!("  Starts with: `{first}`"));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]

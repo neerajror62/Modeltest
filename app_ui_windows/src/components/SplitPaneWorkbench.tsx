@@ -64,15 +64,18 @@ export function SplitPaneWorkbench({ left, middle, right }: SplitPaneWorkbenchPr
 
   useEffect(() => {
     if (!dragging) return;
+    let rafId: number | null = null;
+    let pendingClientX = 0;
 
-    const handleMove = (event: PointerEvent) => {
+    const applyResize = () => {
+      rafId = null;
       const meta = dragMeta.current;
       if (!meta) return;
       const effectiveWidth = Math.max(
         meta.containerWidth,
         MIN_LEFT_PX + MIN_MIDDLE_PX + MIN_RIGHT_PX + SPLITTER_TOTAL_PX,
       );
-      const delta = event.clientX - meta.startX;
+      const delta = pendingClientX - meta.startX;
 
       if (meta.side === 'left') {
         const maxLeft = Math.max(
@@ -89,15 +92,29 @@ export function SplitPaneWorkbench({ left, middle, right }: SplitPaneWorkbenchPr
       }
     };
 
+    const handleMove = (event: PointerEvent) => {
+      pendingClientX = event.clientX;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(applyResize);
+      }
+    };
+
     const handleUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       dragMeta.current = null;
       setDragging(null);
     };
 
-    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointermove', handleMove, { passive: true });
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleUp);
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
@@ -138,9 +155,11 @@ export function SplitPaneWorkbench({ left, middle, right }: SplitPaneWorkbenchPr
         dragging ? 'select-none' : ''
       }`}
     >
-      <div className="flex h-full min-h-0 w-full min-w-[632px] flex-1">
+      <div className={`flex h-full min-h-0 w-full min-w-[632px] flex-1 ${dragging ? 'cursor-col-resize' : ''}`}>
         <div
-          className="flex h-full min-h-0 min-w-[160px] shrink-0 flex-col overflow-hidden"
+          className={`workbench-pane flex h-full min-h-0 min-w-[160px] shrink-0 flex-col overflow-hidden ${
+            dragging ? 'pointer-events-none will-change-[width]' : ''
+          }`}
           style={{ width: `${leftWidth}px` }}
         >
           {left}
@@ -172,7 +191,9 @@ export function SplitPaneWorkbench({ left, middle, right }: SplitPaneWorkbenchPr
 
         <main
           aria-label="Code Editor"
-          className="flex h-full min-h-0 min-w-[240px] flex-1 flex-col overflow-hidden"
+          className={`workbench-pane flex h-full min-h-0 min-w-[240px] flex-1 flex-col overflow-hidden ${
+            dragging ? 'pointer-events-none' : ''
+          }`}
         >
           {middle}
         </main>
@@ -203,7 +224,9 @@ export function SplitPaneWorkbench({ left, middle, right }: SplitPaneWorkbenchPr
 
         <aside
           aria-label="Chat"
-          className="flex h-full min-h-0 min-w-[220px] shrink-0 flex-col overflow-hidden"
+          className={`workbench-pane flex h-full min-h-0 min-w-[220px] shrink-0 flex-col overflow-hidden ${
+            dragging ? 'pointer-events-none will-change-[width]' : ''
+          }`}
           style={{ width: `${rightWidth}px` }}
         >
           {right}

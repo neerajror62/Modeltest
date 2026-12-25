@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Settings, X } from 'lucide-react';
 import {
+  classifyAdvisorMode,
   hostBridge,
   type BatchReviewSummary,
   type ProjectDiagnostic,
   type ReleaseReadinessSummary,
+  type SelfImprovementsState,
 } from '../host/bridge';
 import { useUiStore } from './state/uiStore';
 import { folderTree, isLocalPathAllowed, localFolderBridge, type LocalFolder } from './state/localFolderBridge';
@@ -17,6 +19,7 @@ import { BatchReview, DiffReviewPanel } from './components/DiffReviewPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SplitPaneWorkbench } from './components/SplitPaneWorkbench';
 import {
+  answerTechAdviceQuestion,
   buildBasicOrProjectChatReply,
   buildImprovementAdvisorReport,
   buildRepoGraphFromFiles,
@@ -30,7 +33,9 @@ import {
   formatDeepExplainReply,
   formatProjectCheckSummary,
   isBasicConversationalPrompt,
+  isQuestionOrHowtoPrompt,
   isQuotedOrWordLiteralSearch,
+  isStrictCreatePrompt,
 } from './state/projectCheckIntent';
 
 export function App() {
@@ -38,6 +43,7 @@ export function App() {
   const { snapshot, setSnapshot, tabs, setTabs, activeTabId, setActiveTabId, setFeedback } = ui;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [diffReviewOpen, setDiffReviewOpen] = useState(false);
+  const [diffModalAnimState, setDiffModalAnimState] = useState<'open' | 'closing'>('open');
   const diffDialogRef = useRef<HTMLDialogElement>(null);
   const [folder, setFolder] = useState<LocalFolder | null>(null);
   const selection = useRef(0);
@@ -46,6 +52,24 @@ export function App() {
   const [readiness, setReadiness] = useState<ReleaseReadinessSummary | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [focusTarget, setFocusTarget] = useState<CodeFocusTarget | null>(null);
+  const [selfImproveState, setSelfImproveState] = useState<SelfImprovementsState>(() => ({
+    schema_version: 1,
+    weights_frozen: true,
+    self_improvement_enabled: false,
+    last_audit_at_ms: null,
+    run_status: 'paused',
+    progress_percent: 0,
+    stage_label: '',
+    last_run_summary: null,
+    target_workflow: null,
+    workflow_match_summary: null,
+    workflow_graph: null,
+    workflow_graphs: [],
+    memory_matches: [],
+    thinking_trace: null,
+    corrections: [],
+    proposals: [],
+  }));
   const batchInFlight = useRef(false);
   const saveInFlight = useRef(false);
   const workspace = snapshot?.active_workspace_id;
@@ -66,9 +90,45 @@ export function App() {
     return () => { active = false; };
   }, [workspace, engineState, maxRamMb]);
   useEffect(() => {
+    let active = true;
+    void hostBridge.getSelfImprovementsState().then((state) => {
+      if (active) setSelfImproveState(state);
+    }).catch(() => undefined);
+    const onChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ enabled?: boolean; state?: SelfImprovementsState }>).detail;
+      if (detail?.state) {
+        setSelfImproveState(detail.state);
+      } else if (typeof detail?.enabled === 'boolean') {
+        setSelfImproveState((prev) => ({ ...prev, self_improvement_enabled: detail.enabled! }));
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === 'winengine_self_improvement_enabled_v1') {
+        setSelfImproveState((prev) => ({ ...prev, self_improvement_enabled: ev.newValue === 'true' }));
+      }
+    };
+    window.addEventListener('winengine:self-improvement-changed', onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      active = false;
+      window.removeEventListener('winengine:self-improvement-changed', onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+  useEffect(() => {
     const dialog = diffDialogRef.current;
-    if (diffReviewOpen && !dialog?.open) dialog?.showModal();
-    if (!diffReviewOpen && dialog?.open) dialog.close();
+    if (!dialog) return;
+    if (diffReviewOpen) {
+      setDiffModalAnimState('open');
+      if (!dialog.open) dialog.showModal();
+      return;
+    }
+    if (!dialog.open) return;
+    setDiffModalAnimState('closing');
+    const timer = window.setTimeout(() => {
+      if (diffDialogRef.current?.open) diffDialogRef.current.close();
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [diffReviewOpen]);
   const localTree = useMemo(() => folder && snapshot ? folderTree(folder, snapshot.restricted_paths) : [],
     [folder, snapshot]);
@@ -214,15 +274,31 @@ export function App() {
               void openFile(targetPath);
             }}
           />
-          <TopPowerBar engineState={snapshot.engine_state} onAction={async (action) => {
-            try {
-              const response = await hostBridge.lifecycle(action);
-              setSnapshot(response.snapshot);
-              if (!response.ok) setFeedback(response.message ?? 'That power action is unavailable.');
-            } catch {
-              setFeedback('Could not update engine power.');
-            }
-          }} />
+          <TopPowerBar
+            engineState={snapshot.engine_state}
+            selfImprovementEnabled={selfImproveState.self_improvement_enabled}
+            selfImprovementRunning={selfImproveState.run_status === 'running'}
+            onToggleSelfImprovement={() => {
+              const next = !selfImproveState.self_improvement_enabled;
+              void hostBridge.setSelfImprovementEnabled(next).then((updated) => {
+                setSelfImproveState(updated);
+                setFeedback(
+                  updated.self_improvement_enabled
+                    ? 'Self-Improvement turned ON. Changes require your approval.'
+                    : 'Self-Improvement turned OFF. Background passes stopped.',
+                );
+              }).catch(() => setFeedback('Could not update Self-Improvement setting.'));
+            }}
+            onAction={async (action) => {
+              try {
+                const response = await hostBridge.lifecycle(action);
+                setSnapshot(response.snapshot);
+                if (!response.ok) setFeedback(response.message ?? 'That power action is unavailable.');
+              } catch {
+                setFeedback('Could not update engine power.');
+              }
+            }}
+          />
           <button type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded={settingsOpen}
             title="Settings" onClick={() => setSettingsOpen(true)} className="shrink-0 rounded p-2 hover:bg-zinc-700">
             <Settings className="h-4 w-4" aria-hidden="true" />
@@ -286,6 +362,25 @@ export function App() {
               key={snapshot.active_workspace_id}
               compact
               activeFilePath={activeFilePath}
+              pendingProposals={
+                selfImproveState.self_improvement_enabled
+                  ? selfImproveState.proposals.filter((p) => p.status === 'pending')
+                  : []
+              }
+              onProposalAction={(proposalId, action) => {
+                const req =
+                  action === 'apply'
+                    ? hostBridge.applySelfImprovementProposal(proposalId)
+                    : hostBridge.dismissSelfImprovementProposal(proposalId);
+                void req.then((updated) => {
+                  setSelfImproveState(updated);
+                  setFeedback(
+                    action === 'apply'
+                      ? 'Proposal approved and recorded safely.'
+                      : 'Proposal dismissed.',
+                  );
+                }).catch(() => setFeedback(`Could not ${action} proposal.`));
+              }}
               onSend={async (prompt, signal) => {
                 if (folder && snapshot.engine_state === 'RUNNING') {
                   const prefix = `${folder.name}/`;
@@ -306,10 +401,13 @@ export function App() {
                     : null;
                   const localIntent = classifyWorkbenchPrompt(prompt, { hasFileTarget });
                   const literalSearch = isQuotedOrWordLiteralSearch(prompt) && !localIntent;
+                  const questionFirst = isQuestionOrHowtoPrompt(prompt);
                   const looksLikeWorkspaceFileAction =
-                    /^\/(read|open|search|find|grep|create|edit|batch)\b/i.test(prompt.trim()) ||
-                    hasFileTarget ||
-                    /\b(create|make|new file|search|find|grep|read|open)\b/i.test(lowerPrompt);
+                    !questionFirst &&
+                    (/^\/(read|open|search|find|grep|create|edit|batch)\b/i.test(prompt.trim()) ||
+                      hasFileTarget ||
+                      isStrictCreatePrompt(prompt, hasFileTarget) ||
+                      /\b(search|find|grep|read|open)\b/i.test(lowerPrompt));
 
                   if (literalSearch) {
                     const query = extractLiteralSearchQuery(prompt);
@@ -356,11 +454,36 @@ export function App() {
 
                   if (
                     localIntent ||
+                    questionFirst ||
                     isBasicConversationalPrompt(prompt, hasFileTarget) ||
                     !looksLikeWorkspaceFileAction
                   ) {
                     if (signal.aborted) {
                       throw new DOMException('Chat was cancelled.', 'AbortError');
+                    }
+                    if (localIntent === 'self_audit') {
+                      const status = await hostBridge.getSelfLearningStatus(prompt);
+                      if (signal.aborted) {
+                        throw new DOMException('Chat was cancelled.', 'AbortError');
+                      }
+                      return {
+                        ok: true,
+                        reply: status.message,
+                        affectedFiles: [],
+                        hasDiff: false,
+                      };
+                    }
+                    if (localIntent === 'tech_advice') {
+                      return {
+                        ok: true,
+                        reply: answerTechAdviceQuestion({
+                          prompt,
+                          workspaceName: folder.name,
+                          filePaths: visibleFiles,
+                        }),
+                        affectedFiles: [],
+                        hasDiff: false,
+                      };
                     }
                     if (localIntent === 'compile_diagnostics') {
                       const report = await hostBridge.scanProjectDiagnostics(true);
@@ -382,45 +505,65 @@ export function App() {
                       localIntent === 'improve_project' ||
                       localIntent === 'idea_brainstorm' ||
                       localIntent === 'deep_explain';
+                    const shouldReadCode =
+                      isDeepAnalysis ||
+                      localIntent === 'learn_workflow' ||
+                      localIntent === 'check_summary' ||
+                      Boolean(activeRel) ||
+                      /\b(inside|how does|how it works|xml|kotlin|rust|java|function|class|symbol|layout|activity|logic|explain|contents?)\b/i.test(
+                        prompt,
+                      );
 
-                    const snippetTargets = visibleTreePaths
-                      .filter((fullPath) => {
-                        const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
-                        const base = (rel.split('/').at(-1) ?? rel).toLowerCase();
-                        if (
-                          [
-                            'cargo.toml',
-                            'package.json',
-                            'tsconfig.json',
-                            'cmakelists.txt',
-                            'build.gradle',
-                            'build.gradle.kts',
-                            'settings.gradle',
-                            'settings.gradle.kts',
-                            'pyproject.toml',
-                            'go.mod',
-                            'readme.md',
-                            'readme.txt',
-                            'readme',
-                            'readme.rst',
-                          ].includes(base)
-                        ) {
-                          return true;
-                        }
-                        if (
-                          isDeepAnalysis &&
-                          /\.(rs|ts|tsx|js|jsx|kt|kts|java|c|cc|cpp|h|hpp|py|go)$/i.test(base)
-                        ) {
-                          return true;
-                        }
-                        return false;
-                      })
-                      .slice(0, isDeepAnalysis ? 384 : 12);
+                    const snippetTargetSet = new Set<string>();
+                    const activeFullPath =
+                      activeFilePath && visibleTreePaths.includes(activeFilePath)
+                        ? activeFilePath
+                        : activeRel
+                          ? visibleTreePaths.find(
+                              (p) => (p.startsWith(prefix) ? p.slice(prefix.length) : p) === activeRel,
+                            ) ?? null
+                          : null;
+                    if (activeFullPath) snippetTargetSet.add(activeFullPath);
+
+                    for (const fullPath of visibleTreePaths) {
+                      const rel = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
+                      const base = (rel.split('/').at(-1) ?? rel).toLowerCase();
+                      if (
+                        [
+                          'cargo.toml',
+                          'package.json',
+                          'tsconfig.json',
+                          'cmakelists.txt',
+                          'build.gradle',
+                          'build.gradle.kts',
+                          'settings.gradle',
+                          'settings.gradle.kts',
+                          'pyproject.toml',
+                          'go.mod',
+                          'androidmanifest.xml',
+                          'readme.md',
+                          'readme.txt',
+                          'readme',
+                          'readme.rst',
+                        ].includes(base)
+                      ) {
+                        snippetTargetSet.add(fullPath);
+                      } else if (
+                        shouldReadCode &&
+                        /\.(rs|ts|tsx|js|jsx|kt|kts|java|xml|gradle|c|cc|cpp|h|hpp|py|go|css|html)$/i.test(base)
+                      ) {
+                        snippetTargetSet.add(fullPath);
+                      }
+                    }
+                    const snippetTargets = Array.from(snippetTargetSet).slice(
+                      0,
+                      isDeepAnalysis ? 384 : shouldReadCode ? 36 : 12,
+                    );
 
                     const filesMap: Record<string, string> = {};
                     let totalBytesRead = 0;
                     const maxBytesTotal = 3 * 1024 * 1024;
-                    const maxBytesPerFile = isDeepAnalysis ? 128 * 1024 : 16 * 1024;
+                    const maxBytesPerFile = isDeepAnalysis ? 128 * 1024 : 24 * 1024;
                     for (const fullPath of snippetTargets) {
                       if (signal.aborted) {
                         throw new DOMException('Chat was cancelled.', 'AbortError');
@@ -454,7 +597,13 @@ export function App() {
                       ).slice(0, 12);
                       return {
                         ok: true,
-                        reply: formatDeepExplainReply({ prompt, graph, index }),
+                        reply: formatDeepExplainReply({
+                          prompt,
+                          graph,
+                          index,
+                          filesMap,
+                          activeFilePath: activeRel,
+                        }),
                         affectedFiles: affected,
                         hasDiff: false,
                       };
@@ -467,8 +616,8 @@ export function App() {
                         filesMap,
                       });
                       const index = buildSymbolIndexFromFiles(filesMap);
-                      const report = buildImprovementAdvisorReport({ graph, index });
-                      const mode = localIntent === 'idea_brainstorm' ? 'brainstorm' : 'improve';
+                      const report = buildImprovementAdvisorReport({ graph, index, prompt });
+                      const mode = classifyAdvisorMode(prompt);
                       const affected = Array.from(
                         new Set([
                           ...index.markers.map((m) => m.filePath),
@@ -527,8 +676,19 @@ export function App() {
                 const reply = await hostBridge.sendChatTurn(prompt, folder ? null : activeFilePath, signal);
                 if (!signal.aborted) {
                   void hostBridge.getBatchReview().then(setBatch).catch(() => undefined);
+                  if (selfImproveState.self_improvement_enabled) {
+                    void hostBridge.getSelfImprovementsState().then(setSelfImproveState).catch(() => undefined);
+                  }
                   if (reply.hasDiff || reply.affectedFiles.length > 0) {
-                    void ui.refresh();
+                    await ui.refresh();
+                    if (!folder && reply.hasDiff && reply.affectedFiles.length > 0) {
+                      const rawTarget = reply.affectedFiles[0];
+                      const wsPrefix = `local_paths/workspaces/${snapshot.active_workspace_id}/`;
+                      const fullTarget = rawTarget.startsWith('local_paths/workspaces/')
+                        ? rawTarget
+                        : `${wsPrefix}${rawTarget.replace(/^\/+/, '')}`;
+                      void openFile(fullTarget);
+                    }
                   }
                 }
                 return reply;
@@ -552,9 +712,19 @@ export function App() {
       </footer>
       <dialog
         ref={diffDialogRef}
-        onClose={() => setDiffReviewOpen(false)}
+        data-state={diffModalAnimState}
+        onCancel={(e) => {
+          e.preventDefault();
+          setDiffReviewOpen(false);
+        }}
+        onClose={() => {
+          if (diffReviewOpen) setDiffReviewOpen(false);
+        }}
+        onClick={(e) => {
+          if (e.target === diffDialogRef.current) setDiffReviewOpen(false);
+        }}
         aria-label="Diff Review"
-        className="fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,64rem)] overflow-y-auto rounded-lg border border-zinc-700 bg-[#18181b] p-0 text-zinc-100 backdrop:bg-black/60"
+        className="diff-modal-dialog fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,64rem)] overflow-y-auto rounded-lg border border-zinc-700 bg-[#18181b] p-0 text-zinc-100 backdrop:bg-black/60"
       >
         <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zinc-800 bg-[#1f2024] px-5 py-3">
           <span className="text-sm font-semibold">Changes &amp; Review</span>
