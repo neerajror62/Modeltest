@@ -15,6 +15,7 @@ use std::{
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
+#[derive(Debug)]
 pub enum EditIntent {
     Config,
     Types,

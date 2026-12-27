@@ -294,11 +294,13 @@ fn extract_symbol_from_line(trimmed: &str, rel_lower: &str) -> Option<(&'static 
             .or_else(|| trimmed.strip_prefix("def "))
         {
             if let Some(name) = extract_ident(rest) {
-                return Some(("fn", name, !name.starts_with('_')));
+                let public = !name.starts_with('_');
+                return Some(("fn", name, public));
             }
         } else if let Some(rest) = trimmed.strip_prefix("class ") {
             if let Some(name) = extract_ident(rest) {
-                return Some(("class", name, !name.starts_with('_')));
+                let public = !name.starts_with('_');
+                return Some(("class", name, public));
             }
         }
     } else if [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]

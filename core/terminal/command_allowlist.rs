@@ -1,5 +1,5 @@
 const ALLOWED_BINARIES: &[&str] = &[
-    "cargo", "rustc", "kotlinc", "javac", "gradle", "gradlew", "tsc", "node", "npx", "g++",
+    "cargo", "rustc", "kotlinc", "javac", "gradle", "gradlew", "tsc", "g++",
     "clang++", "cmake",
 ];
 

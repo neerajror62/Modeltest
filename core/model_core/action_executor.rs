@@ -2506,8 +2506,8 @@ mod tests {
         )
         .unwrap();
         assert!(!improve.has_diff);
-        assert!(improve.reply.contains("1. Evidence-Based Fixes & Improvements:"));
-        assert!(improve.reply.contains("2. Domain-Aware Ideas:"));
+        assert!(improve.reply.contains("Real Code Health"));
+        assert!(improve.reply.contains("Ideas"));
         assert!(improve.reply.contains("src/lib.rs:3"));
 
         let deep = execute_intent(&UserIntent::DeepExplain, &ctx, "deep explain").unwrap();

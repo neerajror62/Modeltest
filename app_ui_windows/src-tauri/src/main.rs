@@ -36,6 +36,12 @@ fn main() {
             bridge::remove_web_workflow,
             bridge::research_web_topic,
             bridge::learn_repo_snippets,
+            bridge::get_self_improvements_state,
+            bridge::set_self_improvement_enabled,
+            bridge::run_self_improvement_check,
+            bridge::record_self_correction,
+            bridge::apply_self_improvement_proposal,
+            bridge::dismiss_self_improvement_proposal,
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {

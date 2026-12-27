@@ -275,8 +275,8 @@ fn parse_cargo_toml_node(manifest_path: &str, text: &str) -> CratePackageNode {
     }
 
     if name.is_empty() {
-        let dir = manifest_path
-            .replace('\\', "/")
+        let unix_path = manifest_path.replace('\\', "/");
+        let dir = unix_path
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("workspace");
@@ -325,8 +325,8 @@ fn parse_package_json_node(manifest_path: &str, text: &str) -> CratePackageNode 
     }
 
     if name.is_empty() {
-        let dir = manifest_path
-            .replace('\\', "/")
+        let unix_path = manifest_path.replace('\\', "/");
+        let dir = unix_path
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("node-app");
@@ -390,8 +390,8 @@ fn parse_gradle_node(manifest_path: &str, text: &str) -> CratePackageNode {
         }
     }
 
-    let dir = manifest_path
-        .replace('\\', "/")
+    let unix_path = manifest_path.replace('\\', "/");
+    let dir = unix_path
         .rsplit_once('/')
         .map(|(d, _)| d)
         .unwrap_or("android");
@@ -443,8 +443,8 @@ fn parse_cmake_node(manifest_path: &str, text: &str) -> CratePackageNode {
     }
 
     if name.is_empty() {
-        let dir = manifest_path
-            .replace('\\', "/")
+        let unix_path = manifest_path.replace('\\', "/");
+        let dir = unix_path
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("cpp-target");
@@ -550,7 +550,8 @@ fn resolve_relative_dir(from_file: &str, spec: &str) -> Option<String> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    for seg in spec.replace('\\', "/").split('/') {
+    let unix_spec = spec.replace('\\', "/");
+    for seg in unix_spec.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -1465,6 +1466,51 @@ pub fn inspect_code_contents_from_memory(
     }
 }
 
+/// Bounded, symlink-free walk of one managed workspace.
+fn walk_workspace_files(
+    guard: &PathGuard,
+    root: &Path,
+    ws_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+    truncated: &mut bool,
+) {
+    const MAX_DEPTH: usize = 8;
+    const MAX_FILES: usize = 512;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= MAX_FILES {
+            *truncated = true;
+            return;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(ws_dir) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if kind.is_symlink() || is_sensitive_or_restricted_rel(guard, root, &path, &rel) {
+            continue;
+        }
+        if kind.is_dir() {
+            if depth >= MAX_DEPTH {
+                *truncated = true;
+            } else if !is_hidden_or_build_dir(&entry.file_name().to_string_lossy()) {
+                walk_workspace_files(guard, root, ws_dir, &path, depth + 1, out, truncated);
+            }
+        } else if kind.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
 /// Bounded `PathGuard`-safe workspace code inspection helper.
 /// Reads real source/XML/manifest files (including the active open editor file) while skipping
 /// binaries, lockfiles, symlinks, and restricted paths.
@@ -1476,19 +1522,18 @@ pub fn inspect_code_contents(
     prompt: &str,
     max_files: usize,
 ) -> Result<CodeInspectionReport, String> {
-    let ws = managed_workspace(workspace)?;
+    let ws = workspace.trim();
     let ws_prefix = format!("local_paths/workspaces/{ws}");
-    let ws_dir = root.join("local_paths").join("workspaces").join(&ws);
-    if !ws_dir.exists() {
+    let Ok(ws_dir) = managed_workspace(guard, root, ws) else {
         return Ok(CodeInspectionReport::default());
-    }
+    };
 
     let mut rel_paths = Vec::new();
     let mut truncated = false;
     walk_workspace_files(
         guard,
         root,
-        &ws_prefix,
+        &ws_dir,
         &ws_dir,
         0,
         &mut rel_paths,
@@ -1518,7 +1563,7 @@ pub fn inspect_code_contents(
     if let Some(ref act) = active_clean {
         if !act.is_empty()
             && is_project_relative(act)
-            && !is_sensitive_or_restricted_rel(guard, root, &ws_prefix, act)
+            && !is_sensitive_or_restricted_rel(guard, root, &ws_dir.join(act), act)
             && is_inspectable_code_file(&act.to_ascii_lowercase())
             && !ranked.iter().any(|(_, r)| r.eq_ignore_ascii_case(act))
         {
@@ -1541,7 +1586,7 @@ pub fn inspect_code_contents(
             break;
         }
         let target = ws_dir.join(&rel);
-        let Ok(canonical) = guard.validate_path(&target) else {
+        let Ok(canonical) = guard.validate(&target) else {
             continue;
         };
         let remaining = MAX_EXCERPT_TOTAL_BYTES - total_bytes_read;

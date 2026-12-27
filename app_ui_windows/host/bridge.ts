@@ -3380,21 +3380,21 @@ export const hostBridge = {
   getSelfImprovementEnabled: () =>
     callWebHost<boolean>('get_self_improvement_enabled'),
   setSelfImprovementEnabled: (enabled: boolean) =>
-    callWebHost<SelfImprovementsState>('set_self_improvement_enabled', { enabled }),
+    invokeDesktop<SelfImprovementsState>('set_self_improvement_enabled', { enabled }),
   getSelfImprovementsState: () =>
-    callWebHost<SelfImprovementsState>('get_self_improvements_state'),
+    invokeDesktop<SelfImprovementsState>('get_self_improvements_state'),
   runSelfImprovementCheck: () =>
-    callWebHost<SelfImprovementsState>('run_self_improvement_check'),
+    invokeDesktop<SelfImprovementsState>('run_self_improvement_check'),
   recordSelfCorrection: (promptPattern: string, wrongIntent: string, expectedIntent: string) =>
-    callWebHost<SelfImprovementsState>('record_self_correction', {
+    invokeDesktop<SelfImprovementsState>('record_self_correction', {
       promptPattern,
       wrongIntent,
       expectedIntent,
     }),
   applySelfImprovementProposal: (proposalId: string) =>
-    callWebHost<SelfImprovementsState>('apply_self_improvement_proposal', { proposalId }),
+    invokeDesktop<SelfImprovementsState>('apply_self_improvement_proposal', { proposalId }),
   dismissSelfImprovementProposal: (proposalId: string) =>
-    callWebHost<SelfImprovementsState>('dismiss_self_improvement_proposal', { proposalId }),
+    invokeDesktop<SelfImprovementsState>('dismiss_self_improvement_proposal', { proposalId }),
 
   getTrainingInternetEnabled: () =>
     invokeDesktop<boolean>('get_training_internet_enabled'),

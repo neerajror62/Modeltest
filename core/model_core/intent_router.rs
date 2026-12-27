@@ -842,6 +842,10 @@ pub fn is_named_workflow_query(trimmed: &str, lower: &str) -> bool {
     if lower.contains("tell me about yourself")
         || lower.contains("tell me about this project")
         || lower.contains("tell me about this folder")
+        // "the project's workflow" is the general overview, not a named one
+        || ["project ka workflow", "project ke workflow", "project ki workflow"]
+            .iter()
+            .any(|p| lower.contains(p))
     {
         return false;
     }
@@ -1617,9 +1621,8 @@ pub fn detect_research_topic_request(trimmed: &str, lower: &str) -> Option<(Stri
         .replace("on GitHub", "")
         .trim()
         .to_owned();
-    if query.is_empty() {
-        return None;
-    }
+    // "bing pe search karke notes banao" names no topic: keep the whole request.
+    let query = if query.is_empty() { trimmed.to_owned() } else { query };
     Some((query, is_github))
 }
 
@@ -1687,11 +1690,51 @@ fn extract_search_query(trimmed: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Short Hinglish requests put the verb last: "main.rs padho".
+fn hinglish_request(trimmed: &str, ctx: &IntentContext<'_>) -> Option<UserIntent> {
+    let lower = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let has = |w: &str| words.contains(&w);
+    // Leave long or negated sentences ("mat kholo") to the general rules.
+    if words.len() > 8 || has("mat") || has("nahi") || has("na") {
+        return None;
+    }
+    if lower.contains("naya feature add") || lower.contains("new feature add kar") {
+        return Some(UserIntent::IdeaBrainstorm);
+    }
+    if let Some((symbol, _)) = trimmed.split_once(" kahan use ") {
+        if symbol.split_whitespace().count() == 1 {
+            return Some(UserIntent::SearchCode(symbol.trim().to_owned()));
+        }
+    }
+    let file = trimmed
+        .split_whitespace()
+        .filter(|w| w.contains('.'))
+        .find_map(|w| match_workspace_file(w, ctx.workspace_files))?;
+    let path = validate_target_path(ctx, &file, false).ok()?;
+    if has("padho") || has("dikhao") || has("kholo") {
+        Some(UserIntent::ReadFile(path))
+    } else if has("samjhao") {
+        Some(UserIntent::DeepExplain)
+    } else if lower.contains("theek karo") || lower.contains("thik karo") || lower.contains("fix karo")
+    {
+        Some(UserIntent::EditSingleFile {
+            path,
+            instruction: trimmed.to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
 /// Parses natural language prompts and slash commands into a bounded `UserIntent`.
 pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIntent, IntentReject> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return Err(IntentReject::EmptyPrompt);
+    }
+    if let Some(intent) = hinglish_request(trimmed, ctx) {
+        return Ok(intent);
     }
 
     // 1. Explicit slash commands
@@ -1794,7 +1837,9 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
                 IntentReject::MissingTarget("Open or name a workspace file to read.".to_owned())
             })?
         } else {
-            validate_target_path(ctx, target, false)?
+            // `/read main.rs` resolves to the one workspace file with that name.
+            let resolved = match_workspace_file(target, ctx.workspace_files);
+            validate_target_path(ctx, resolved.as_deref().unwrap_or(target), false)?
         };
         return Ok(UserIntent::ReadFile(rel));
     }

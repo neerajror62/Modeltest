@@ -236,3 +236,21 @@ pub mod release_gate {
     #[path = "ipc_no_localhost_audit.rs"]
     pub mod ipc_no_localhost_audit;
 }
+
+#[path = "../registry/language_registry.rs"]
+pub mod language_registry;
+
+#[path = "../ast_tools/mod.rs"]
+pub mod ast_tools;
+
+#[path = "../verify/pipeline.rs"]
+pub mod verify_pipeline;
+
+#[path = "../memory_log/verified_log.rs"]
+pub mod verified_log;
+
+#[path = "../memory_log/recorder.rs"]
+pub mod verified_recorder;
+
+#[path = "../memory_log/auto_learn.rs"]
+pub mod auto_learn;

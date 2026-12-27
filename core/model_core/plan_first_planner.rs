@@ -421,7 +421,7 @@ pub fn build_execution_plan(
             plan_only,
             blocked_reason: None,
         },
-        Ok(UserIntent::AnswerOnly) => {
+        Ok(UserIntent::AnswerOnly | UserIntent::TechAdvice) => {
             if let Some(wf) = workflow {
                 for lang in wf.language_counts.keys().take(4) {
                     push_unique_lang(&mut detected_languages, lang);

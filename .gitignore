@@ -13,3 +13,6 @@ coverage/
 
 /local_paths/batch_plans/*
 !/local_paths/batch_plans/.gitkeep
+
+# local training data
+memory/

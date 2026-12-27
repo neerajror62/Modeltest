@@ -147,6 +147,16 @@ impl PathGuard {
         Ok(())
     }
 
+    /// `check_path` as a `Result`, returning the canonical path when allowed.
+    pub fn validate(&self, target: &Path) -> Result<PathBuf, String> {
+        let check = self.check_path(&target.to_string_lossy());
+        if check.allowed {
+            Ok(PathBuf::from(check.canonical_path))
+        } else {
+            Err(check.reason)
+        }
+    }
+
     pub fn check_path(&self, target: &str) -> PathCheckResult {
         let trimmed = target.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {

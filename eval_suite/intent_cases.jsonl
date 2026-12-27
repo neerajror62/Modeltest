@@ -1,0 +1,30 @@
+{"id": "i01", "prompt": "Hello there", "expect": "AnswerOnly"}
+{"id": "i02", "prompt": "namaste", "expect": "AnswerOnly"}
+{"id": "i03", "prompt": "kaise ho", "expect": "AnswerOnly"}
+{"id": "i04", "prompt": "thanks bhai", "expect": "AnswerOnly"}
+{"id": "i05", "prompt": "/read main.rs", "expect": "ReadFile"}
+{"id": "i06", "prompt": "read src/lib.rs", "expect": "ReadFile"}
+{"id": "i07", "prompt": "main.rs padho", "expect": "ReadFile"}
+{"id": "i08", "prompt": "main.rs dikhao", "expect": "ReadFile"}
+{"id": "i09", "prompt": "show me main.rs", "expect": "ReadFile"}
+{"id": "i10", "prompt": "src/lib.rs kholo", "expect": "ReadFile"}
+{"id": "i11", "prompt": "search WorkspaceIo", "expect": "SearchCode"}
+{"id": "i12", "prompt": "find parse_user_intent", "expect": "SearchCode"}
+{"id": "i13", "prompt": "WorkspaceIo kahan use hua hai", "expect": "SearchCode"}
+{"id": "i14", "prompt": "where is PathGuard defined", "expect": "SearchCode"}
+{"id": "i15", "prompt": "create file src/utils.rs with a helper function", "expect": "CreateFile"}
+{"id": "i16", "prompt": "ek nayi file notes.txt banao", "expect": "CreateFile"}
+{"id": "i17", "prompt": "make a txt file", "expect": "CreateFile"}
+{"id": "i18", "prompt": "fix src/main.rs", "expect": "EditSingleFile"}
+{"id": "i19", "prompt": "src/main.rs me bug theek karo", "expect": "EditSingleFile"}
+{"id": "i20", "prompt": "update src/lib.rs to add logging", "expect": "EditSingleFile"}
+{"id": "i21", "prompt": "build check karo", "expect": "CompileDiagnostics"}
+{"id": "i22", "prompt": "compile errors dikhao", "expect": "CompileDiagnostics"}
+{"id": "i23", "prompt": "run cargo check", "expect": "CompileDiagnostics"}
+{"id": "i24", "prompt": "project ka workflow", "expect": "LearnWorkflow"}
+{"id": "i25", "prompt": "is project ka kaam samjhao", "expect": "LearnWorkflow"}
+{"id": "i26", "prompt": "project ko improve karne ke ideas do", "expect": "ImproveProject"}
+{"id": "i27", "prompt": "how can I improve this project", "expect": "ImproveProject"}
+{"id": "i28", "prompt": "isme kya naya feature add kar sakte hain", "expect": "IdeaBrainstorm"}
+{"id": "i29", "prompt": "give me new feature ideas", "expect": "IdeaBrainstorm"}
+{"id": "i30", "prompt": "main.rs ko detail me samjhao", "expect": "DeepExplain"}

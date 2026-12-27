@@ -59,6 +59,10 @@ impl PendingBatch {
         })
     }
 
+    pub(crate) fn plan(&self) -> &EditPlan {
+        &self.plan
+    }
+
     pub fn workspace(&self) -> &str {
         self.plan.workspace()
     }

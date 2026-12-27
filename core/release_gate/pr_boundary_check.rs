@@ -89,6 +89,7 @@ fn is_protected_release_or_runtime_path(normalized_key: &str) -> bool {
     [
         "local_paths/backups/",
         "local_paths/quarantine/",
+        "local_paths/restricted_vault/",
         "local_paths/chat_memory/",
         "local_paths/logs/",
         "local_paths/models/weights_meta/",
@@ -142,7 +143,9 @@ pub fn check_diff_paths_with_guard(paths: &[String], guard: &PathGuard) -> Bound
             || key.contains("/local_paths/")
         {
             let guard_res = guard.check_path(&clean);
-            if !guard_res.allowed || is_protected_release_or_runtime_path(&key) {
+            // The tracked placeholder is the one file allowed in the gate folder.
+            let placeholder = key == "local_paths/release_gates/.gitkeep";
+            if !placeholder && (!guard_res.allowed || is_protected_release_or_runtime_path(&key)) {
                 findings.push(BoundaryFinding {
                     category: "RestrictedPath".into(),
                     path: "[REDACTED_RESTRICTED_PATH]".into(),
@@ -225,9 +228,12 @@ mod tests {
             &guard,
         );
         assert!(!report.passed);
-        assert!(report
+        // Both are blocked as restricted; `secret.txt` is also flagged by name.
+        let restricted = report
             .findings
             .iter()
-            .all(|f| f.category == "RestrictedPath"));
+            .filter(|f| f.category == "RestrictedPath")
+            .count();
+        assert_eq!(restricted, 2, "{:?}", report.findings);
     }
 }

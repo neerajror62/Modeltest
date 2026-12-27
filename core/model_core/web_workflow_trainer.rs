@@ -483,8 +483,9 @@ fn remove_tag_blocks_ci(html: &str, tag: &str) -> String {
 }
 
 fn extract_tag_contents_ci(html: &str, tag: &str, max_items: usize) -> Vec<String> {
-    let open_pat = format!("<{tag}");
-    let close_pat = format!("</{tag}>");
+    // Patterns are lowercased to match the lowercased haystack (`groupId`).
+    let open_pat = format!("<{tag}").to_ascii_lowercase();
+    let close_pat = format!("</{tag}>").to_ascii_lowercase();
     let lower = html.to_ascii_lowercase();
     let mut results = Vec::new();
     let mut cursor = 0usize;
@@ -1030,11 +1031,12 @@ pub fn extract_maven_xml_summary(
         summary_parts.push(line);
     }
 
+    let joined = summary_parts.join(" · ");
     let summary = truncate_chars(
         if summary_parts.is_empty() {
             title.as_str()
         } else {
-            &summary_parts.join(" · ")
+            &joined
         },
         MAX_SUMMARY_CHARS,
     );
@@ -1916,20 +1918,7 @@ pub fn extract_repo_workflow_summary_with_tree(
             .collect()
     };
 
-    let summary = RepoWorkflowSummary {
-        purpose,
-        stack_languages,
-        workspace_modules: modules,
-        entrypoints,
-        dependency_edges: edges,
-        pipeline_stages: stages,
-        execution_flow,
-        public_symbols: symbols,
-        markers,
-        files_analyzed: files.len().min(MAX_REPO_FILES),
-        file_tree,
-        file_snapshots,
-        workflow_graph: (!entrypoints.is_empty() || !modules.is_empty() || !edges.is_empty())
+    let workflow_graph = (!entrypoints.is_empty() || !modules.is_empty() || !edges.is_empty())
             .then(|| CompactWorkflowGraph {
                 entrypoint: entrypoints
                     .first()
@@ -1948,8 +1937,9 @@ pub fn extract_repo_workflow_summary_with_tree(
                 } else {
                     execution_flow.iter().take(6).cloned().collect()
                 },
-            }),
-        workflow_graphs: entrypoints
+            });
+
+    let workflow_graphs = entrypoints
             .iter()
             .take(4)
             .map(|ep| CompactWorkflowGraph {
@@ -1972,7 +1962,23 @@ pub fn extract_repo_workflow_summary_with_tree(
                     execution_flow.iter().take(6).cloned().collect()
                 },
             })
-            .collect(),
+            .collect();
+
+    let summary = RepoWorkflowSummary {
+        purpose,
+        stack_languages,
+        workspace_modules: modules,
+        entrypoints,
+        dependency_edges: edges,
+        pipeline_stages: stages,
+        execution_flow,
+        public_symbols: symbols,
+        markers,
+        files_analyzed: files.len().min(MAX_REPO_FILES),
+        file_tree,
+        file_snapshots,
+        workflow_graph,
+        workflow_graphs,
     };
     (summary, headings, workflow_steps, api_terms)
 }
@@ -2181,11 +2187,12 @@ fn build_repo_entry_from_snippets_with_tree(
     if !repo_workflow.markers.is_empty() {
         parts.push(format!("{} TODO/stub markers", repo_workflow.markers.len()));
     }
+    let joined = parts.join(" · ");
     let summary = truncate_chars(
         if parts.is_empty() {
             title
         } else {
-            &parts.join(" · ")
+            &joined
         },
         MAX_SUMMARY_CHARS,
     );
@@ -3701,11 +3708,9 @@ impl WebWorkflowStore {
             .to_ascii_lowercase();
             let identity_tokens = tokenize_alnum(&identity_text);
 
-            let mut tech_parts = vec![
-                entry.host.as_str(),
-                &entry.headings.join(" "),
-                &entry.api_terms.join(" "),
-            ];
+            let headings_text = entry.headings.join(" ");
+            let api_text = entry.api_terms.join(" ");
+            let mut tech_parts = vec![entry.host.as_str(), &headings_text, &api_text];
             let rw_tech;
             let rw_body;
             if let Some(ref rw) = entry.repo_workflow {
@@ -4756,7 +4761,7 @@ mod tests {
         let entry = extract_maven_xml_summary(&mv, pom, "web");
         assert_eq!(entry.title, "Media3 ExoPlayer");
         assert!(entry.summary.contains("Android media playback library"));
-        assert!(entry.summary.contains("androidx.annotation:annotation:1.8.0"));
+        assert!(entry.summary.contains("androidx.annotation:annotation:1.8.0"), "summary={}", entry.summary);
     }
 
     #[test]

@@ -136,6 +136,11 @@ impl MemoryLedger {
         }
     }
 
+    /// The previous user message, used to resolve follow-ups.
+    pub fn last_prompt(&self) -> Option<&str> {
+        self.turns.back().map(|(prompt, _)| prompt.as_str())
+    }
+
     pub fn record_turn(&mut self, guard: &PathGuard, root: &Path, prompt: &str, reply: &str) {
         let clean = |text| {
             truncate(

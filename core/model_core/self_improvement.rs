@@ -1530,7 +1530,7 @@ pub fn deduplicate_workflow_steps(
                 continue;
             }
             if step_lower == "entry" || step_lower.starts_with("entry (") {
-                if let Some(existing_pos) = out.iter().position(|existing| {
+                if let Some(existing_pos) = out.iter().position(|existing: &String| {
                     let el = existing.to_ascii_lowercase();
                     el == "entry" || el.starts_with("entry (")
                 }) {
@@ -1927,7 +1927,15 @@ pub fn match_internal_workflow_memory(
             .collect();
 
         let target_label = extract_target_workflow_label(Some(entry));
-        if shared.len() >= 3 || pct >= 35 {
+        // Stack names ("rust", "tauri") show a similar architecture, not shared code.
+        const STACK_WORDS: [&str; 10] = [
+            "rust", "cargo", "tauri", "ipc", "wgpu", "webview", "desktop", "src", "toml", "dependencies",
+        ];
+        let symbol_shared = shared
+            .iter()
+            .filter(|t| !STACK_WORDS.contains(&t.as_str()))
+            .count();
+        if symbol_shared >= 3 || (pct >= 35 && symbol_shared > 0) {
             matches.push(InternalMemoryMatch {
                 classification: MemoryMatchClassification::MatchedExisting,
                 source_store: "web_workflows".to_owned(),

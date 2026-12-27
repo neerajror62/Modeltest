@@ -1,0 +1,3 @@
+# Set to true to verify approved batch edits and log them to memory/.
+# This runs your project's build scripts and tests.
+record_verified = false

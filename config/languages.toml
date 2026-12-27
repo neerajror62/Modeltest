@@ -1,0 +1,139 @@
+# Add a language here; no code change is needed. Empty check/test = not verified.
+
+[languages.rust]
+tier = 1
+extensions = ["rs"]
+check = ["cargo", "check", "--offline"]
+test = ["cargo", "test", "--offline"]
+
+[languages.python]
+tier = 1
+extensions = ["py"]
+check = ["python3", "-m", "compileall", "-q", "."]
+test = ["python3", "-m", "unittest"]
+
+[languages.typescript]
+tier = 1
+extensions = ["ts", "tsx"]
+check = ["tsc", "--noEmit"]
+test = []
+
+[languages.javascript]
+tier = 1
+extensions = ["js", "jsx", "mjs", "cjs"]
+check = []
+test = []
+
+[languages.c]
+tier = 1
+extensions = ["c", "h"]
+check = []
+test = []
+
+[languages.cpp]
+tier = 1
+extensions = ["cpp", "cc", "cxx", "hpp"]
+check = []
+test = []
+
+[languages.go]
+tier = 1
+extensions = ["go"]
+check = ["go", "vet", "./..."]
+test = ["go", "test", "./..."]
+
+[languages.java]
+tier = 1
+extensions = ["java"]
+check = []
+test = ["gradle", "test"]
+
+[languages.kotlin]
+tier = 1
+extensions = ["kt", "kts"]
+check = []
+test = ["gradle", "test"]
+
+[languages.swift]
+tier = 1
+extensions = ["swift"]
+check = ["swift", "build"]
+test = ["swift", "test"]
+
+[languages.csharp]
+tier = 1
+extensions = ["cs"]
+check = ["dotnet", "build", "--no-restore"]
+test = ["dotnet", "test", "--no-restore"]
+
+[languages.sql]
+tier = 1
+extensions = ["sql"]
+check = []
+test = []
+
+[languages.shell]
+tier = 1
+extensions = ["sh", "bash"]
+check = ["bash", "-n"]
+test = []
+
+[languages.html]
+tier = 1
+extensions = ["html", "htm"]
+check = []
+test = []
+
+[languages.css]
+tier = 1
+extensions = ["css"]
+check = []
+test = []
+
+[languages.php]
+tier = 2
+extensions = ["php"]
+check = []
+test = []
+
+[languages.ruby]
+tier = 2
+extensions = ["rb"]
+check = []
+test = []
+
+[languages.dart]
+tier = 2
+extensions = ["dart"]
+check = []
+test = []
+
+[languages.scala]
+tier = 2
+extensions = ["scala"]
+check = []
+test = []
+
+[languages.zig]
+tier = 2
+extensions = ["zig"]
+check = []
+test = []
+
+[languages.lua]
+tier = 2
+extensions = ["lua"]
+check = []
+test = []
+
+[languages.haskell]
+tier = 2
+extensions = ["hs"]
+check = []
+test = []
+
+[languages.elixir]
+tier = 2
+extensions = ["ex", "exs"]
+check = []
+test = []

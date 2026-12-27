@@ -2,6 +2,8 @@
 //! overview, plan-first preview & execution, all-language awareness, and strict
 //! UI telemetry sanitization.
 
+use crate::memory_ledger::MemoryLedger;
+use crate::intent_router::{resolve_follow_up_prompt, ShortTermTurn};
 use crate::action_executor::{execute_intent, ActionExecutionContext};
 use crate::batch_planner_hook::PlanBudget;
 use crate::edit_plan::DEFAULT_MAX_FILES;
@@ -1455,8 +1457,8 @@ fn answer_howto_question(trimmed: &str, lower: &str, locale: ReplyLocale) -> Opt
         || lower.contains("banaun")
         || lower.contains("banau")
         || lower.contains("banao")
-        || trimmed.includes("बनाएं")
-        || trimmed.includes("बनाएँ")
+        || trimmed.contains("बनाएं")
+        || trimmed.contains("बनाएँ")
     {
         return Some(match locale {
             ReplyLocale::HindiDevanagari => [
@@ -1714,6 +1716,36 @@ pub fn scoped_conversational_reply(
 
 /// Validates engine state and memory bounds, normalizes Hindi/Hinglish intents,
 /// runs plan-first checks, executes workspace actions, and records bounded memory cleanly.
+/// Turns "isko fix karo" into a concrete request using the file named last turn.
+pub fn resolve_with_last_turn(
+    guard: &PathGuard,
+    root: &Path,
+    workspace: &str,
+    prompt: &str,
+    workspace_files: &[String],
+) -> String {
+    let Ok(memory) = MemoryLedger::load(guard, root, workspace) else {
+        return prompt.to_owned();
+    };
+    let Some(last) = memory.last_prompt() else {
+        return prompt.to_owned();
+    };
+    let target_file = last.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '_');
+        workspace_files
+            .iter()
+            .find(|f| *f == word || f.rsplit('/').next() == Some(word))
+            .cloned()
+    });
+    let history = [ShortTermTurn {
+        prompt: last.to_owned(),
+        intent_kind: String::new(),
+        target_file,
+        topic: None,
+    }];
+    resolve_follow_up_prompt(prompt, &history)
+}
+
 pub fn handle_chat_turn(
     guard: &PathGuard,
     workspace_root: &Path,
@@ -1790,7 +1822,14 @@ pub fn handle_chat_turn(
 
     let learned_store = LearnedPatternsStore::load_or_default(guard, workspace_root);
     let typo_corrected = learned_store.apply_typo_corrections(prompt);
-    let stripped = strip_plan_prefix(&typo_corrected);
+    let resolved = resolve_with_last_turn(
+        guard,
+        workspace_root,
+        safe_ws,
+        &typo_corrected,
+        &workspace_files,
+    );
+    let stripped = strip_plan_prefix(&resolved);
     let normalized = normalize_for_intent_routing(stripped);
     let intent_ctx = IntentContext {
         guard,
@@ -2069,6 +2108,24 @@ mod tests {
     fn strips_telemetry_tags_plugins_and_browser_mode_lines() {
         let raw = "[default_ws · rust · 320/1024 MB RAM]\nActive plugins: Rust Diagnostic Normalizer\nProcessed request in local browser workbench mode: \"hi\".\nReady to review your changes.";
         assert_eq!(sanitize_assistant_reply(raw), "Ready to review your changes.");
+    }
+
+    #[test]
+    fn follow_up_reuses_the_file_named_last_turn() {
+        use super::resolve_with_last_turn;
+        use crate::memory_ledger::MemoryLedger;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("local_paths/chat_memory")).unwrap();
+        let guard = PathGuard::new(root.clone(), None);
+        let files = vec!["src/main.rs".to_owned()];
+        let mut memory = MemoryLedger::load(&guard, &root, "default_ws").unwrap();
+        memory.record_turn(&guard, &root, "explain main.rs", "ok");
+        memory.save(&guard, &root, "default_ws").unwrap();
+        assert_eq!(
+            resolve_with_last_turn(&guard, &root, "default_ws", "isko fix karo", &files),
+            "fix src/main.rs"
+        );
     }
 
     #[test]
@@ -2651,12 +2708,12 @@ mod tests {
             );
             assert!(res.ok, "prompt '{prompt}' failed: {}", res.reply);
             assert!(
-                res.reply.contains("1. Evidence-Based Fixes & Improvements:"),
+                res.reply.contains("Real Code Health"),
                 "missing section 1 for '{prompt}': {}",
                 res.reply
             );
             assert!(
-                res.reply.contains("2. Domain-Aware Ideas:"),
+                res.reply.contains("Ideas"),
                 "missing section 2 for '{prompt}': {}",
                 res.reply
             );

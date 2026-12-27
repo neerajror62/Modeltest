@@ -9,6 +9,8 @@ use std::{
     },
 };
 use tauri::Manager;
+use winengine_core::auto_learn::{auto_learn, GithubFetcher};
+use winengine_core::verified_recorder::AppliedBatch;
 use winengine_core::{
     action_executor::{execute_intent_detailed, ActionExecutionContext},
     batch_applier::{BatchStatus, PendingBatch},
@@ -17,7 +19,7 @@ use winengine_core::{
         get_training_internet_enabled as bridge_get_training_internet,
         learn_repo_snippets_via_bridge, learn_web_workflow_via_bridge,
         reindex_web_workflow_via_bridge, remove_web_workflow_via_bridge,
-        research_web_topic_via_bridge, sanitize_assistant_reply, scoped_conversational_reply,
+        research_web_topic_via_bridge, resolve_with_last_turn, sanitize_assistant_reply, scoped_conversational_reply,
         set_training_internet_setting,
     },
     compiler_driver::{BatchCheckStatus, BatchDiagnostic, CompilerDriver},
@@ -33,8 +35,10 @@ use winengine_core::{
     runtime_self_check::{readiness_check, EmbeddedRuntime, Readiness},
     sampling_engine::SamplingConfig,
     self_improvement::{
-        record_compile_scan_feedback, record_diff_review_feedback, DiffFeedbackDecision,
-        LearnedPatternsStore,
+        apply_improvement_proposal, dismiss_improvement_proposal, record_compile_scan_feedback,
+        record_correction_lesson, record_diff_review_feedback, run_self_improvement_audit,
+        set_self_improvement_enabled as store_self_improvement_enabled, DiffFeedbackDecision,
+        LearnedPatternsStore, SelfImprovementsStore,
     },
     smoke_runner::{run_offline_smoke, BridgeSources},
     web_workflow_trainer::{
@@ -496,7 +500,9 @@ pub async fn handle_chat_message(
         let workspace_files = collect_workspace_file_summary(&guard, root, &workspace);
         let learned = LearnedPatternsStore::load_or_default(&guard, root);
         let typo_fixed = learned.apply_typo_corrections(prompt);
-        let normalized_prompt = normalize_for_intent_routing(&typo_fixed);
+        // "isko fix karo" refers to the file named in the previous turn.
+        let followed = resolve_with_last_turn(&guard, root, &workspace, &typo_fixed, &workspace_files);
+        let normalized_prompt = normalize_for_intent_routing(&followed);
         let intent = match parse_user_intent(
             &normalized_prompt,
             &IntentContext {
@@ -1069,6 +1075,16 @@ pub async fn resolve_batch_review(
             }
             _ => {}
         }
+        // Verification runs tests, so it is opt-in and off the review path.
+        if status == BatchStatus::Applied && diagnostics.is_empty() {
+            let applied = AppliedBatch::capture(&batch);
+            let (guard, root) = (state.guard(), root.clone());
+            std::thread::spawn(move || {
+                if let Err(err) = applied.record(&guard, &root) {
+                    eprintln!("Verified logging failed: {err}");
+                }
+            });
+        }
         let mut e = state.engine.lock().unwrap();
         e.batch_stop = None;
         if e.epoch == epoch {
@@ -1175,4 +1191,102 @@ pub async fn learn_repo_snippets(
     })
     .await
     .map_err(|_| "Could not index these repository snippets.".to_owned())
+}
+
+#[tauri::command]
+pub fn get_self_improvements_state(
+    state: tauri::State<HostState>,
+) -> Result<SelfImprovementsStore, String> {
+    let guard = state.guard();
+    Ok(SelfImprovementsStore::load_or_default(&guard, &state.workspace_root))
+}
+
+#[tauri::command]
+pub fn set_self_improvement_enabled(
+    state: tauri::State<HostState>,
+    enabled: bool,
+) -> Result<SelfImprovementsStore, String> {
+    let guard = state.guard();
+    store_self_improvement_enabled(&guard, &state.workspace_root, enabled)
+}
+
+/// Audits the active workspace. It only creates proposals; no source is edited.
+#[tauri::command]
+pub async fn run_self_improvement_check(
+    app: tauri::AppHandle,
+) -> Result<SelfImprovementsStore, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let root = &state.workspace_root;
+        let guard = state.guard();
+        if !SelfImprovementsStore::load_or_default(&guard, root).self_improvement_enabled {
+            return Err("Turn self-improvement on first.".to_owned());
+        }
+        // Learn from GitHub first (only if training internet is on), then audit.
+        if let Err(err) = auto_learn(&guard, root, &GithubFetcher) {
+            eprintln!("Auto research failed: {err}");
+        }
+        let (workspace, _) = active(root, &guard)?;
+        let managed = winengine_core::edit_plan::managed_workspace(&guard, root, &workspace)
+            .map_err(|_| "The workspace is restricted.")?;
+        let files: Vec<(String, String)> = collect_workspace_file_summary(&guard, root, &workspace)
+            .into_iter()
+            .filter_map(|path| {
+                let target =
+                    winengine_core::edit_plan::checked_target(&guard, root, &managed, &path).ok()?;
+                if std::fs::metadata(&target).ok()?.len() > 256 * 1024 {
+                    return None;
+                }
+                Some((path, std::fs::read_to_string(target).ok()?))
+            })
+            .collect();
+        run_self_improvement_audit(&guard, root, &files)
+    })
+    .await
+    .map_err(|_| "Could not run the self-improvement check.".to_owned())?
+}
+
+#[tauri::command]
+pub fn record_self_correction(
+    state: tauri::State<HostState>,
+    prompt_pattern: String,
+    wrong_intent: String,
+    expected_intent: String,
+) -> Result<SelfImprovementsStore, String> {
+    if [&prompt_pattern, &wrong_intent, &expected_intent]
+        .iter()
+        .any(|v| v.len() > 512)
+    {
+        return Err("That correction is too long.".into());
+    }
+    let guard = state.guard();
+    record_correction_lesson(
+        &guard,
+        &state.workspace_root,
+        &prompt_pattern,
+        &wrong_intent,
+        &expected_intent,
+    )?;
+    Ok(SelfImprovementsStore::load_or_default(
+        &guard,
+        &state.workspace_root,
+    ))
+}
+
+#[tauri::command]
+pub fn apply_self_improvement_proposal(
+    state: tauri::State<HostState>,
+    proposal_id: String,
+) -> Result<SelfImprovementsStore, String> {
+    let guard = state.guard();
+    apply_improvement_proposal(&guard, &state.workspace_root, &proposal_id)
+}
+
+#[tauri::command]
+pub fn dismiss_self_improvement_proposal(
+    state: tauri::State<HostState>,
+    proposal_id: String,
+) -> Result<SelfImprovementsStore, String> {
+    let guard = state.guard();
+    dismiss_improvement_proposal(&guard, &state.workspace_root, &proposal_id)
 }
