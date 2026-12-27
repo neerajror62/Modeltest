@@ -25,20 +25,28 @@ fn main() {
     let mut total = 0;
     for line in cases.lines().filter(|l| !l.trim().is_empty()) {
         let case: serde_json::Value = serde_json::from_str(line).expect("valid case");
-        let field = |name: &str| case[name].as_str().expect("string field").to_owned();
+        let id = case["id"].as_str().expect("id").to_owned();
+        let prompt = case["prompt"].as_str().expect("prompt").to_owned();
+        let expect = case["expect"].as_str().expect("expect").to_owned();
+        let expect_contains = case["expect_contains"].as_str();
         total += 1;
-        let got = format!("{:?}", parse_user_intent(&field("prompt"), &ctx));
-        // `got` looks like `Ok(ReadFile("src/main.rs"))`.
-        let variant = got
-            .strip_prefix("Ok(")
-            .unwrap_or(&got)
-            .split(['(', ' ', ')'])
-            .next()
-            .unwrap_or_default();
-        if variant == field("expect") {
-            passed.insert(field("id"));
+
+        let got = format!("{:?}", parse_user_intent(&prompt, &ctx));
+        // `got` looks like `Ok(ReadFile("src/main.rs"))` or `Err(PathBlocked(...))`.
+        let variant = if got.starts_with("Err(") {
+            "Err"
         } else {
-            println!("MISS {} {:?}: want {}, got {got}", field("id"), field("prompt"), field("expect"));
+            got.strip_prefix("Ok(")
+                .unwrap_or(&got)
+                .split(['(', ' ', '{', ')'])
+                .next()
+                .unwrap_or_default()
+        };
+        let arg_ok = expect_contains.is_none_or(|needle| got.contains(needle));
+        if variant == expect && arg_ok {
+            passed.insert(id);
+        } else {
+            println!("MISS {id} {prompt:?}: want {expect} ({expect_contains:?}), got {got}");
         }
     }
 
@@ -46,6 +54,7 @@ fn main() {
     let baseline: BTreeSet<String> = std::fs::read_to_string(&baseline_path)
         .unwrap_or_default()
         .lines()
+        .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect();
     let regressed: Vec<_> = baseline.difference(&passed).collect();

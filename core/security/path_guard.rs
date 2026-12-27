@@ -74,6 +74,8 @@ pub struct PathGuard {
     workspace_root: PathBuf,
     restricted_config_path: PathBuf,
     restricted_paths: Vec<String>,
+    cached_root_key: String,
+    cached_rules: Vec<(String, String)>,
 }
 
 impl PathGuard {
@@ -84,9 +86,27 @@ impl PathGuard {
             workspace_root,
             restricted_config_path: cfg,
             restricted_paths: Vec::new(),
+            cached_root_key: String::new(),
+            cached_rules: Vec::new(),
         };
         guard.reload();
         guard
+    }
+
+    fn rebuild_cache(&mut self) {
+        let root_canon = resolve_canonical(".", &self.workspace_root);
+        self.cached_root_key = normalize_key(&root_canon.to_string_lossy());
+        self.cached_rules = self
+            .restricted_paths
+            .iter()
+            .map(|rule| {
+                let rule_canon = resolve_canonical(rule, &self.workspace_root);
+                (
+                    normalize_key(&rule_canon.to_string_lossy()),
+                    normalize_key(rule),
+                )
+            })
+            .collect();
     }
 
     pub fn reload(&mut self) {
@@ -100,6 +120,7 @@ impl PathGuard {
                     .collect();
             }
         }
+        self.rebuild_cache();
     }
 
     pub fn restricted_paths(&self) -> &[String] {
@@ -117,6 +138,7 @@ impl PathGuard {
         }
         self.restricted_paths.push(trimmed.to_string());
         self.save()?;
+        self.rebuild_cache();
         Ok(true)
     }
 
@@ -127,6 +149,7 @@ impl PathGuard {
         let removed = self.restricted_paths.len() < before;
         if removed {
             self.save()?;
+            self.rebuild_cache();
         }
         Ok(removed)
     }
@@ -173,13 +196,10 @@ impl PathGuard {
         let canonical_key = normalize_key(&canonical.to_string_lossy());
         let raw_key = normalize_key(trimmed);
 
-        for rule in &self.restricted_paths {
-            let rule_canon = resolve_canonical(rule, &self.workspace_root);
-            let rule_key = normalize_key(&rule_canon.to_string_lossy());
-            let rule_raw = normalize_key(rule);
-            if canonical_key == rule_key
+        for (rule_key, rule_raw) in &self.cached_rules {
+            if canonical_key == *rule_key
                 || canonical_key.starts_with(&format!("{rule_key}/"))
-                || raw_key == rule_raw
+                || raw_key == *rule_raw
                 || raw_key.starts_with(&format!("{rule_raw}/"))
             {
                 return PathCheckResult {
@@ -192,9 +212,8 @@ impl PathGuard {
             }
         }
 
-        let root_canon = resolve_canonical(".", &self.workspace_root);
-        let root_key = normalize_key(&root_canon.to_string_lossy());
-        if canonical_key != root_key && !canonical_key.starts_with(&format!("{root_key}/")) {
+        let root_key = &self.cached_root_key;
+        if canonical_key != *root_key && !canonical_key.starts_with(&format!("{root_key}/")) {
             return PathCheckResult {
                 allowed: false,
                 requested_path: trimmed.into(),

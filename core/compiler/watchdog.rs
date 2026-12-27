@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::error_normalizer::{normalize_diagnostics, NormalizedError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 pub enum WatchdogState {
     RUNNING,
     STALLED,

@@ -2675,6 +2675,16 @@ pub fn record_correction_lesson(
 /// Step 4 (Apply): Requires explicit user approval. Never silently edits workspace source files.
 /// For intent-rule proposals, records a guarded rule in `learned_patterns.json`.
 /// For source-file proposals, creates a backup-first snapshot check and marks the proposal applied.
+fn parse_replace_once_patch(patch: &str) -> Option<(&str, &str)> {
+    let body = patch.strip_prefix("replace_once:\n<<<\n")?;
+    let body = body.strip_suffix("\n>>>")?;
+    let (old_s, new_s) = body.split_once("\n===\n")?;
+    if old_s.is_empty() || old_s == new_s {
+        return None;
+    }
+    Some((old_s, new_s))
+}
+
 pub fn apply_improvement_proposal(
     guard: &PathGuard,
     root: &Path,
@@ -2689,27 +2699,52 @@ pub fn apply_improvement_proposal(
         return Ok(store);
     }
 
+    let mut action_note = "Reviewed".to_owned();
     if prop.kind == "intent_rule" {
         let mut learned = LearnedPatternsStore::load_or_default(guard, root);
         let pattern = prop.title.clone();
-        learned.record_rejected_intent(&pattern, "previous_intent", "user_approved_rule");
-        let _ = learned.save(guard, root);
+        let (wrong, preferred) = prop
+            .rationale
+            .split_once("->")
+            .map(|(w, p)| (w.trim(), p.trim()))
+            .filter(|(w, p)| !w.is_empty() && !p.is_empty())
+            .unwrap_or(("previous_intent", "user_approved_rule"));
+        learned.record_rejected_intent(&pattern, wrong, preferred);
+        learned.save(guard, root)?;
+        action_note = "Applied intent rule".to_owned();
     } else if !prop.target_path.is_empty() && prop.target_path != LEARNED_PATTERNS_PATH {
         let check = guard.check_path(&prop.target_path);
         if !check.allowed {
             return Err("Proposal target is blocked by workspace security policy.".to_owned());
         }
-        // Backup-first gate: if the target file exists locally, copy a backup before approval completes.
-        let src_path = root.join(&prop.target_path);
+        let src_path = PathBuf::from(&check.canonical_path);
         if src_path.is_file() {
             let backup_dir = root.join("local_paths/backups/self_improve");
-            let _ = fs::create_dir_all(&backup_dir);
+            fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
             let backup_name = format!(
                 "{}_{}.bak",
                 compute_sha256_bytes(prop.id.as_bytes()).chars().take(8).collect::<String>(),
                 current_epoch_ms()
             );
-            let _ = fs::copy(&src_path, backup_dir.join(backup_name));
+            fs::copy(&src_path, backup_dir.join(backup_name)).map_err(|e| e.to_string())?;
+
+            if let Some((old_s, new_s)) = parse_replace_once_patch(&prop.suggested_patch) {
+                let current = fs::read_to_string(&src_path).map_err(|e| e.to_string())?;
+                let matches = current.matches(old_s).count();
+                if matches != 1 {
+                    return Err(format!(
+                        "Could not safely apply patch: expected 1 match, found {matches}."
+                    ));
+                }
+                let updated = current.replacen(old_s, new_s, 1);
+                write_atomic_bytes(&src_path, updated.as_bytes())?;
+                action_note = format!("Applied patch to {} (backup saved)", prop.target_path);
+            } else {
+                action_note = format!(
+                    "Advisory approved for {} (no auto-patch attached; backup saved)",
+                    prop.target_path
+                );
+            }
         }
     }
 
@@ -2719,7 +2754,7 @@ pub fn apply_improvement_proposal(
         .iter()
         .filter(|p| p.status != ProposalStatus::Pending)
         .count();
-    store.last_run_summary = Some(format!("0 new proposals · Reviewed: {reviewed_count}"));
+    store.last_run_summary = Some(format!("{action_note} · Reviewed: {reviewed_count}"));
     store.save(guard, root)?;
     Ok(store)
 }

@@ -4651,6 +4651,115 @@ export async function invokeWebHost<T>(command: string, args: Record<string, unk
         Array.isArray(args.snippets) ? (args.snippets as RepoFileSnippet[]) : [],
       ) as T;
 
+    case 'get_latest_thinking': {
+      const si = loadSelfImprovementsState();
+      if (!si.thinking_trace) return null as T;
+      return {
+        id: `think-web-${si.last_audit_at_ms ?? Date.now()}`,
+        prompt_summary: si.stage_label || 'Latest workspace reasoning trace',
+        locale: 'en',
+        resolved_prompt: si.stage_label || '',
+        intent_kind: 'SelfAudit',
+        confidence: 80,
+        risk_level: 'low',
+        negated_or_guarded: false,
+        blocked_reason: null,
+        critique_notes: [si.thinking_trace.stopped_reason ?? 'No safety or policy conflicts detected.'],
+        refined_plan: si.thinking_trace.steps.map((s) => s.title),
+        reflection_lesson: si.last_run_summary ?? null,
+        stages: si.thinking_trace.steps.map((s) => ({
+          stage: s.step,
+          key: s.key,
+          title: s.title,
+          summary: s.summary,
+          highlights: s.highlights,
+        })),
+        created_at_ms: si.last_audit_at_ms ?? Date.now(),
+      } as T;
+    }
+
+    case 'get_dataset_stats':
+      return {
+        verified_total: 0,
+        rejected_total: 0,
+        train_count: 0,
+        val_count: 0,
+        by_language: {},
+        by_human_lang: {},
+        malformed_lines: 0,
+      } as T;
+
+    case 'get_auto_learning_status': {
+      const si = loadSelfImprovementsState();
+      const summary = getLearnedSummary();
+      return {
+        weights_frozen: summary.weights_frozen,
+        self_improvement_enabled: si.self_improvement_enabled,
+        training_internet_enabled: loadTrainingInternetEnabled(),
+        mined_rules_count: 0,
+        session_turn_count: 0,
+        active_file: null,
+        last_error_code: null,
+        dataset: {
+          verified_total: 0,
+          rejected_total: 0,
+          train_count: 0,
+          val_count: 0,
+          by_language: {},
+          by_human_lang: {},
+          malformed_lines: 0,
+        },
+        recent_rules: [],
+        latest_thinking_id: si.thinking_trace ? `think-web-${si.last_audit_at_ms ?? 0}` : null,
+      } as T;
+    }
+
+    case 'run_self_search_upgrade': {
+      const updated = runSelfImprovementAuditInBrowser();
+      const summary = getLearnedSummary();
+      return {
+        internal_findings: updated.proposals.slice(0, 12).map((p) => ({
+          id: p.id,
+          category: p.kind,
+          title: p.title,
+          target_path: p.target_path,
+          line: p.line ?? 1,
+          rationale: p.rationale,
+          old_snippet: null,
+          new_snippet: null,
+          score: p.score,
+        })),
+        staged_proposals: updated.proposals.filter((p) => p.status === 'pending').length,
+        external_learn: {
+          internet_enabled: loadTrainingInternetEnabled(),
+          learned: [],
+          skipped: [],
+          errors: [],
+          notes: [],
+        },
+        status: {
+          weights_frozen: summary.weights_frozen,
+          self_improvement_enabled: updated.self_improvement_enabled,
+          training_internet_enabled: loadTrainingInternetEnabled(),
+          mined_rules_count: 0,
+          session_turn_count: 0,
+          active_file: null,
+          last_error_code: null,
+          dataset: {
+            verified_total: 0,
+            rejected_total: 0,
+            train_count: 0,
+            val_count: 0,
+            by_language: {},
+            by_human_lang: {},
+            malformed_lines: 0,
+          },
+          recent_rules: [],
+          latest_thinking_id: updated.thinking_trace ? `think-web-${updated.last_audit_at_ms ?? 0}` : null,
+        },
+      } as T;
+    }
+
     default:
       throw new Error(`Unsupported command: ${command}`);
   }

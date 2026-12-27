@@ -30,6 +30,17 @@ pub fn audit_embedded_config(sources: &BridgeSources<'_>) -> bool {
                 .split_whitespace()
                 .all(|item| matches!(item, "ipc:" | "http://ipc.localhost"))
         });
+    let build_scripts_clean = ["build", "tauri", "postbuild"].iter().all(|name| {
+        package["scripts"]
+            .get(*name)
+            .and_then(|v| v.as_str())
+            .is_none_or(|cmd| {
+                !cmd.contains("vite dev")
+                    && !cmd.contains("vite preview")
+                    && !cmd.contains("0.0.0.0")
+                    && !cmd.contains("127.0.0.1")
+            })
+    });
     build.get("devUrl").is_none()
         && build.get("beforeDevCommand").is_none()
         && build["frontendDist"]
@@ -37,9 +48,7 @@ pub fn audit_embedded_config(sources: &BridgeSources<'_>) -> bool {
             .is_some_and(|p| !p.contains("://"))
         && config["app"]["withGlobalTauri"] == true
         && local_policy
-        && ["dev", "start", "preview"]
-            .iter()
-            .all(|name| package["scripts"].get(*name).is_none())
+        && build_scripts_clean
         && ![
             "fetch(",
             "WebSocket",

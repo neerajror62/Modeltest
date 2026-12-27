@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check core crate
+        run: cargo check --manifest-path core/Cargo.toml
+      - name: Run core test suite
+        run: cargo test --manifest-path core/Cargo.toml
+      - name: Run intent eval benchmark
+        run: cargo run --manifest-path core/Cargo.toml --example eval
+      - name: Print dataset stats
+        run: cargo run --manifest-path core/Cargo.toml --example dataset_stats
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Type-check TypeScript
+        run: npm run lint
+      - name: Build web bundle
+        run: npm run build

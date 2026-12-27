@@ -5,19 +5,22 @@
 
 use crate::hindi_locale::{detect_locale, ReplyLocale};
 use crate::path_guard::PathGuard;
-use crate::redactor::redact_text;
+use crate::redactor::contains_sensitive_data;
 use crate::verify_pipeline::{Verdict, VerifyReport};
-use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 const MAX_FIELD: usize = 64 * 1024;
-const VERIFIED: &str = "memory/verified_dataset.jsonl";
-const REJECTED: &str = "memory/rejected.jsonl";
+pub const VERIFIED_PATH: &str = "memory/verified_dataset.jsonl";
+pub const REJECTED_PATH: &str = "memory/rejected.jsonl";
+const VERIFIED_IDS: &str = "memory/verified_dataset.ids";
+const REJECTED_IDS: &str = "memory/rejected.ids";
 
 pub struct Trajectory<'a> {
     pub prompt: &'a str,
@@ -34,16 +37,15 @@ pub enum Logged {
     Skipped(&'static str),
 }
 
-fn looks_sensitive(guard: &PathGuard, root: &Path, text: &str) -> bool {
-    const EXTRA: &str = concat!(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        r"|\bAKIA[0-9A-Z]{16}\b",
-        // allows a type between the name and the value: `password: &str = ".."`
-        r#"|(?i:password|passwd|secret|token|api_?key)[^\n]{0,40}?[:=]\s*["'][^"']{6,}["']"#,
-        r"|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-    );
-    redact_text(text, guard.restricted_paths(), root).redaction_count > 0
-        || Regex::new(EXTRA).map_or(true, |re| re.is_match(text))
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetStats {
+    pub verified_total: usize,
+    pub rejected_total: usize,
+    pub train_count: usize,
+    pub val_count: usize,
+    pub by_language: BTreeMap<String, usize>,
+    pub by_human_lang: BTreeMap<String, usize>,
+    pub malformed_lines: usize,
 }
 
 fn hash(parts: &[&str]) -> String {
@@ -55,21 +57,66 @@ fn hash(parts: &[&str]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn id_exists_streaming(ids_path: &Path, jsonl_path: &Path, target_id: &str) -> Result<bool, String> {
+    if ids_path.is_file() {
+        let file = std::fs::File::open(ids_path).map_err(|e| e.to_string())?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            if line.trim() == target_id {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let file = match std::fs::File::open(jsonl_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if v["id"].as_str() == Some(target_id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn needs_leading_newline(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() == 0 {
+        return false;
+    }
+    if file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).is_ok() && byte[0] != b'\n'
+}
+
 pub fn record(
     guard: &PathGuard,
     root: &Path,
     entry: &Trajectory<'_>,
     report: &VerifyReport,
 ) -> Result<Logged, String> {
-    let (path, errors) = match &report.verdict {
+    let (path, ids_rel, errors) = match &report.verdict {
         Verdict::Passed if !report.checks.contains(&"test") => {
             return Ok(Logged::Skipped("no tests ran"))
         }
         Verdict::Passed if report.content == entry.before_code => {
             return Ok(Logged::Skipped("nothing changed"))
         }
-        Verdict::Passed => (VERIFIED, Vec::new()),
-        Verdict::Failed(errors) => (REJECTED, errors.clone()),
+        Verdict::Passed => (VERIFIED_PATH, VERIFIED_IDS, Vec::new()),
+        Verdict::Failed(errors) => (REJECTED_PATH, REJECTED_IDS, errors.clone()),
         Verdict::Unverified(_) => return Ok(Logged::Skipped("unverified")),
     };
     let fields = [
@@ -82,7 +129,10 @@ pub fn record(
     if fields.iter().any(|f| f.len() > MAX_FIELD) {
         return Ok(Logged::Skipped("too large"));
     }
-    if fields.iter().any(|f| looks_sensitive(guard, root, f)) {
+    if fields
+        .iter()
+        .any(|f| contains_sensitive_data(f, guard.restricted_paths(), root, true))
+    {
         return Ok(Logged::Skipped("possible secret or personal data"));
     }
 
@@ -115,38 +165,75 @@ pub fn record(
 
     let _lock = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target = guard.validate(&root.join(path))?;
-    let existing = match std::fs::read_to_string(&target) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.to_string()),
-    };
-    let duplicate = existing
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .any(|v| v["id"] == line["id"]);
-    if duplicate {
+    let ids_target = guard.validate(&root.join(ids_rel))?;
+    if id_exists_streaming(&ids_target, &target, &id)? {
         return Ok(Logged::Duplicate);
     }
     std::fs::create_dir_all(target.parent().ok_or("No memory directory.")?)
         .map_err(|e| e.to_string())?;
+    let gap = if needs_leading_newline(&target) { "\n" } else { "" };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&target)
         .map_err(|e| e.to_string())?;
     // A half-written earlier line must not swallow this record.
-    let gap = if existing.is_empty() || existing.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
     file.write_all(format!("{gap}{line}\n").as_bytes())
         .map_err(|e| e.to_string())?;
+    if let Ok(mut ids_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ids_target)
+    {
+        let _ = ids_file.write_all(format!("{id}\n").as_bytes());
+    }
     Ok(if errors.is_empty() {
         Logged::Verified
     } else {
         Logged::Rejected
     })
+}
+
+/// Computes quality metrics over `memory/verified_dataset.jsonl` and `memory/rejected.jsonl`
+/// using streaming reads to stay within the low-RAM budget.
+pub fn dataset_stats(root: &Path) -> DatasetStats {
+    let mut stats = DatasetStats::default();
+    if let Ok(file) = std::fs::File::open(root.join(VERIFIED_PATH)) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) => {
+                    stats.verified_total += 1;
+                    match v["split"].as_str() {
+                        Some("val") => stats.val_count += 1,
+                        _ => stats.train_count += 1,
+                    }
+                    if let Some(lang) = v["language"].as_str() {
+                        *stats.by_language.entry(lang.to_owned()).or_insert(0) += 1;
+                    }
+                    if let Some(hl) = v["human_lang"].as_str() {
+                        *stats.by_human_lang.entry(hl.to_owned()).or_insert(0) += 1;
+                    }
+                }
+                Err(_) => stats.malformed_lines += 1,
+            }
+        }
+    }
+    if let Ok(file) = std::fs::File::open(root.join(REJECTED_PATH)) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<Value>(&line).is_ok() {
+                stats.rejected_total += 1;
+            } else {
+                stats.malformed_lines += 1;
+            }
+        }
+    }
+    stats
 }
 
 #[cfg(test)]
@@ -194,10 +281,20 @@ mod tests {
             log("z", Verdict::Passed, "const password: &str = \"hunter2222\";"),
             Logged::Skipped(_)
         ));
-        let verified = std::fs::read_to_string(root.join(VERIFIED)).unwrap();
+        assert!(matches!(
+            log("z2", Verdict::Passed, "let k = \"AKIAIOSFODNN7EXAMPLE\";"),
+            Logged::Skipped(_)
+        ));
+        let verified = std::fs::read_to_string(root.join(VERIFIED_PATH)).unwrap();
         assert_eq!(verified.lines().count(), 1);
         let row: Value = serde_json::from_str(verified.trim()).unwrap();
         assert_eq!(row["test_status"], "pass");
         assert!(!verified.contains("hunter2222"));
+
+        let stats = dataset_stats(&root);
+        assert_eq!(stats.verified_total, 1);
+        assert_eq!(stats.rejected_total, 1);
+        assert_eq!(stats.by_language.get("rust"), Some(&1));
+        assert_eq!(stats.by_human_lang.get("hinglish"), Some(&1));
     }
 }

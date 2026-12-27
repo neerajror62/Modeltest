@@ -96,6 +96,7 @@ pub struct HostState {
     pending_batch: Mutex<Option<(u32, PendingBatch)>>,
     batch_revision: AtomicU32,
     diagnostics: Mutex<Vec<BatchDiagnostic>>,
+    verify_running: Arc<AtomicBool>,
     gate_passed: bool,
 }
 
@@ -137,6 +138,7 @@ impl HostState {
             pending_batch: Mutex::new(None),
             batch_revision: AtomicU32::new(0),
             diagnostics: Mutex::new(Vec::new()),
+            verify_running: Arc::new(AtomicBool::new(false)),
             gate_passed,
         })
     }
@@ -151,14 +153,14 @@ impl HostState {
     }
     fn snapshot(&self) -> Result<Value, String> {
         let (power, cap, used) = {
-            let e = self.engine.lock().unwrap();
+            let e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
             (
                 e.power,
                 e.cap_mb,
                 e.model.as_ref().map_or(0, |m| m.used_mb()),
             )
         };
-        self.workspace.lock().unwrap().snapshot(
+        self.workspace.lock().unwrap_or_else(|e| e.into_inner()).snapshot(
             &self.workspace_root,
             &self.guard(),
             power.label(),
@@ -167,11 +169,11 @@ impl HostState {
         )
     }
     fn publish(&self, batch: PendingBatch, epoch: u64, request: u32) -> bool {
-        let engine = self.engine.lock().unwrap();
+        let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         if engine.power != Power::Running || engine.epoch != epoch || engine.turn != Some(request) {
             return false;
         }
-        let mut pending = self.pending_batch.lock().unwrap();
+        let mut pending = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
         if pending.is_some() {
             return false;
         }
@@ -180,13 +182,13 @@ impl HostState {
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
         *pending = Some((revision, batch));
-        self.diagnostics.lock().unwrap().clear();
+        self.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).clear();
         true
     }
     pub fn shutdown(&self) {
-        self.engine.lock().unwrap().stop();
-        self.pending_batch.lock().unwrap().take();
-        self.diagnostics.lock().unwrap().clear();
+        self.engine.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.pending_batch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -201,7 +203,7 @@ pub fn runtime_readiness(state: tauri::State<HostState>) -> Readiness {
     let lang = active(&state.workspace_root, &guard)
         .map(|(_, lang)| lang)
         .unwrap_or_default();
-    let e = state.engine.lock().unwrap();
+    let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
     let mut readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
     if !state.gate_passed {
         readiness.ready = false;
@@ -222,7 +224,7 @@ pub fn release_readiness_summary(state: tauri::State<HostState>) -> ReleaseReadi
     let lang = active(&state.workspace_root, &guard)
         .map(|(_, lang)| lang)
         .unwrap_or_default();
-    let e = state.engine.lock().unwrap();
+    let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
     let readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
     let pre_release_ok = state.gate_passed
         && winengine_core::wiring_audit::run_pre_release_checks_with_root(
@@ -256,7 +258,7 @@ pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<V
                 true
             }
             "PAUSE" => {
-                let mut e = state.engine.lock().unwrap();
+                let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                 if e.power != Power::Running {
                     false
                 } else {
@@ -269,7 +271,7 @@ pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<V
                 }
             }
             "RESUME" => {
-                let mut e = state.engine.lock().unwrap();
+                let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                 if e.power != Power::Paused || e.model.is_none() {
                     false
                 } else {
@@ -282,7 +284,7 @@ pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<V
                 let guard = state.guard();
                 let (_, lang) = active(&state.workspace_root, &guard)?;
                 let (epoch, cap_mb) = {
-                    let e = state.engine.lock().unwrap();
+                    let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                     if e.power != Power::Off {
                         return Err("The engine is already on.".into());
                     }
@@ -298,7 +300,7 @@ pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<V
                     false
                 } else {
                     let loaded = EmbeddedRuntime::mount(&guard, &state.workspace_root, cap_mb);
-                    let mut e = state.engine.lock().unwrap();
+                    let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                     if epoch != e.epoch || cap_mb != e.cap_mb {
                         false
                     } else {
@@ -330,7 +332,7 @@ pub async fn set_engine_power(app: tauri::AppHandle, action: String) -> Result<V
 pub fn set_engine_ram_cap(state: tauri::State<HostState>, cap: u32) -> Result<Value, String> {
     let cap = cap.clamp(256, 32_768);
     let stopped = {
-        let mut e = state.engine.lock().unwrap();
+        let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         if cap < e.cap_mb {
             if let Some(stop) = &e.batch_stop {
                 stop.store(true, Ordering::SeqCst);
@@ -349,8 +351,8 @@ pub fn set_engine_ram_cap(state: tauri::State<HostState>, cap: u32) -> Result<Va
         }
     };
     if stopped {
-        state.pending_batch.lock().unwrap().take();
-        state.diagnostics.lock().unwrap().clear();
+        state.pending_batch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     Ok(json!({"ok":true, "snapshot":state.snapshot()?}))
 }
@@ -373,17 +375,17 @@ pub fn workspace_action(
     } else {
         Some(state.acquire()?)
     };
-    if switching && state.pending_batch.lock().unwrap().is_some() {
+    if switching && state.pending_batch.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         return Err("Review or cancel the pending batch before switching workspaces.".into());
     }
-    let mut result = state.workspace.lock().unwrap().action(
+    let mut result = state.workspace.lock().unwrap_or_else(|e| e.into_inner()).action(
         &state.workspace_root,
         state.guard(),
         action,
         false,
     )?;
     if switching {
-        state.diagnostics.lock().unwrap().clear();
+        state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     if !readonly {
         result["snapshot"] = state.snapshot()?;
@@ -439,7 +441,7 @@ pub async fn handle_chat_message(
         let root = &state.workspace_root;
         let (workspace, lang) = active(root, &guard)?;
         let (model, epoch, budget) = {
-            let mut e = state.engine.lock().unwrap();
+            let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             let readiness = readiness_check(&guard, e.model.as_deref(), &lang, e.cap_mb, e.error);
             if e.power != Power::Running || !readiness.ready {
                 return Ok(chat(
@@ -467,7 +469,7 @@ pub async fn handle_chat_message(
         struct Turn<'a>(&'a Mutex<Engine>, u32);
         impl Drop for Turn<'_> {
             fn drop(&mut self) {
-                let mut e = self.0.lock().unwrap();
+                let mut e = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 if e.turn == Some(self.1) {
                     e.turn = None;
                 }
@@ -475,7 +477,7 @@ pub async fn handle_chat_message(
         }
         let _turn = Turn(&state.engine, request_id);
         let poll = || {
-            let e = state.engine.lock().unwrap();
+            let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             if e.turn != Some(request_id) {
                 return RunnerControlSignal::Cancel;
             }
@@ -503,7 +505,7 @@ pub async fn handle_chat_message(
         // "isko fix karo" refers to the file named in the previous turn.
         let followed = resolve_with_last_turn(&guard, root, &workspace, &typo_fixed, &workspace_files);
         let normalized_prompt = normalize_for_intent_routing(&followed);
-        let intent = match parse_user_intent(
+        let parsed_intent = parse_user_intent(
             &normalized_prompt,
             &IntentContext {
                 guard: &guard,
@@ -512,7 +514,19 @@ pub async fn handle_chat_message(
                 active_file: file,
                 workspace_files: &workspace_files,
             },
-        ) {
+        );
+        let _thinking = run_thinking_pass(
+            &guard,
+            root,
+            &ThinkingInput {
+                raw_prompt: prompt,
+                resolved_prompt: &followed,
+                active_file: file,
+                workspace_files: &workspace_files,
+                intent: parsed_intent.as_ref(),
+            },
+        );
+        let intent = match parsed_intent {
             Ok(intent) => intent,
             Err(reject) => {
                 return Ok(chat(
@@ -528,10 +542,10 @@ pub async fn handle_chat_message(
             ..Default::default()
         };
         let weights_path = model.weights.path().to_string_lossy();
-        let dirty_files = state.workspace.lock().unwrap().dirty_relative_paths(&workspace);
+        let dirty_files = state.workspace.lock().unwrap_or_else(|e| e.into_inner()).dirty_relative_paths(&workspace);
 
         if let UserIntent::EditBatch { goal } = &intent {
-            if state.pending_batch.lock().unwrap().is_some() {
+            if state.pending_batch.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 return Ok(chat(false, "Apply or cancel the pending batch first."));
             }
             if let Some(rest) = goal.strip_prefix("/batch ") {
@@ -640,7 +654,7 @@ pub async fn handle_chat_message(
             return Ok(match exec {
                 Ok(outcome) => {
                     if !outcome.modified_contents.is_empty() {
-                        let mut ws = state.workspace.lock().unwrap();
+                        let mut ws = state.workspace.lock().unwrap_or_else(|e| e.into_inner());
                         for (full_path, before, after) in outcome.modified_contents {
                             ws.record_diff(full_path, before, after);
                         }
@@ -669,7 +683,7 @@ pub async fn handle_chat_message(
             });
         }
 
-        let diagnostics = std::mem::take(&mut *state.diagnostics.lock().unwrap());
+        let diagnostics = std::mem::take(&mut *state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()));
         let failed = diagnostics
             .iter()
             .filter(|d| d.status != BatchCheckStatus::Passed)
@@ -721,7 +735,7 @@ pub async fn handle_chat_message(
 
 #[tauri::command]
 pub fn cancel_chat_message(state: tauri::State<HostState>, request_id: u32) {
-    let mut e = state.engine.lock().unwrap();
+    let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
     if e.turn == Some(request_id) {
         e.turn = None;
     } else {
@@ -1007,7 +1021,7 @@ pub async fn resolve_batch_review(
         let guard = state.guard();
         let (workspace, _) = active(root, &guard)?;
         let (epoch, budget) = {
-            let e = state.engine.lock().unwrap();
+            let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             (
                 e.epoch,
                 PlanBudget {
@@ -1018,7 +1032,7 @@ pub async fn resolve_batch_review(
             )
         };
         let batch = {
-            let mut pending = state.pending_batch.lock().unwrap();
+            let mut pending = state.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
             if !pending
                 .as_ref()
                 .is_some_and(|(id, batch)| *id == revision && batch.workspace() == workspace)
@@ -1038,7 +1052,7 @@ pub async fn resolve_batch_review(
             return Ok(batch.cancel(&guard, root, budget));
         }
         let stop = Arc::new(AtomicBool::new(false));
-        state.engine.lock().unwrap().batch_stop = Some(Arc::clone(&stop));
+        state.engine.lock().unwrap_or_else(|e| e.into_inner()).batch_stop = Some(Arc::clone(&stop));
         let (status, diagnostics) = finish_approved_code_edit(
             &guard,
             root,
@@ -1048,7 +1062,7 @@ pub async fn resolve_batch_review(
             &mut CompilerDriver::default(),
             stop,
             || {
-                let e = state.engine.lock().unwrap();
+                let e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                 if e.power == Power::Running && e.epoch == epoch && e.cap_mb >= budget.max_ram_mb {
                     RunnerControlSignal::Continue
                 } else {
@@ -1075,22 +1089,33 @@ pub async fn resolve_batch_review(
             }
             _ => {}
         }
-        // Verification runs tests, so it is opt-in and off the review path.
-        if status == BatchStatus::Applied && diagnostics.is_empty() {
+        // Verification runs tests, so it is opt-in, off the review path, and single-flight.
+        if status == BatchStatus::Applied
+            && diagnostics.is_empty()
+            && !state.verify_running.swap(true, Ordering::SeqCst)
+        {
             let applied = AppliedBatch::capture(&batch);
             let (guard, root) = (state.guard(), root.clone());
+            let flag = Arc::clone(&state.verify_running);
             std::thread::spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _reset = ResetFlag(flag);
                 if let Err(err) = applied.record(&guard, &root) {
                     eprintln!("Verified logging failed: {err}");
                 }
             });
         }
-        let mut e = state.engine.lock().unwrap();
+        let mut e = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         e.batch_stop = None;
         if e.epoch == epoch {
-            *state.diagnostics.lock().unwrap() = diagnostics;
+            *state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()) = diagnostics;
             if matches!(status, BatchStatus::Conflict | BatchStatus::Unavailable) {
-                *state.pending_batch.lock().unwrap() = Some((revision, batch));
+                *state.pending_batch.lock().unwrap_or_else(|e| e.into_inner()) = Some((revision, batch));
             }
         }
         Ok(status)
@@ -1194,6 +1219,12 @@ pub async fn learn_repo_snippets(
 }
 
 #[tauri::command]
+pub fn get_self_improvement_enabled(state: tauri::State<HostState>) -> bool {
+    let guard = state.guard();
+    SelfImprovementsStore::load_or_default(&guard, &state.workspace_root).self_improvement_enabled
+}
+
+#[tauri::command]
 pub fn get_self_improvements_state(
     state: tauri::State<HostState>,
 ) -> Result<SelfImprovementsStore, String> {
@@ -1210,7 +1241,26 @@ pub fn set_self_improvement_enabled(
     store_self_improvement_enabled(&guard, &state.workspace_root, enabled)
 }
 
-/// Audits the active workspace. It only creates proposals; no source is edited.
+fn collect_auditable_files(
+    guard: &PathGuard,
+    root: &Path,
+    workspace: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let managed = winengine_core::edit_plan::managed_workspace(guard, root, workspace)
+        .map_err(|_| "The workspace is restricted.")?;
+    Ok(collect_workspace_file_summary(guard, root, workspace)
+        .into_iter()
+        .filter_map(|path| {
+            let target = winengine_core::edit_plan::checked_target(guard, root, &managed, &path).ok()?;
+            if std::fs::metadata(&target).ok()?.len() > 256 * 1024 {
+                return None;
+            }
+            Some((path, std::fs::read_to_string(target).ok()?))
+        })
+        .collect())
+}
+
+/// Audits the active workspace, runs self-search + gated GitHub research, and creates reviewable proposals.
 #[tauri::command]
 pub async fn run_self_improvement_check(
     app: tauri::AppHandle,
@@ -1222,24 +1272,11 @@ pub async fn run_self_improvement_check(
         if !SelfImprovementsStore::load_or_default(&guard, root).self_improvement_enabled {
             return Err("Turn self-improvement on first.".to_owned());
         }
-        // Learn from GitHub first (only if training internet is on), then audit.
-        if let Err(err) = auto_learn(&guard, root, &GithubFetcher) {
-            eprintln!("Auto research failed: {err}");
-        }
         let (workspace, _) = active(root, &guard)?;
-        let managed = winengine_core::edit_plan::managed_workspace(&guard, root, &workspace)
-            .map_err(|_| "The workspace is restricted.")?;
-        let files: Vec<(String, String)> = collect_workspace_file_summary(&guard, root, &workspace)
-            .into_iter()
-            .filter_map(|path| {
-                let target =
-                    winengine_core::edit_plan::checked_target(&guard, root, &managed, &path).ok()?;
-                if std::fs::metadata(&target).ok()?.len() > 256 * 1024 {
-                    return None;
-                }
-                Some((path, std::fs::read_to_string(target).ok()?))
-            })
-            .collect();
+        let files = collect_auditable_files(&guard, root, &workspace)?;
+        if let Err(err) = core_self_search_upgrade(&guard, root, &files, &[], &GithubFetcher) {
+            eprintln!("Self-search upgrade failed: {err}");
+        }
         run_self_improvement_audit(&guard, root, &files)
     })
     .await
@@ -1289,4 +1326,136 @@ pub fn dismiss_self_improvement_proposal(
 ) -> Result<SelfImprovementsStore, String> {
     let guard = state.guard();
     dismiss_improvement_proposal(&guard, &state.workspace_root, &proposal_id)
+}
+
+fn learned_summary_json(store: &LearnedPatternsStore) -> Value {
+    let s = store.summary();
+    json!({
+        "weights_frozen": s.weights_frozen,
+        "active_typo_rules": s.active_typo_rules,
+        "active_rejected_guards": s.active_rejected_guards,
+        "active_hints": s.active_hints,
+        "quarantined_items": s.quarantined_items,
+        "compile_scans": s.compile_scans,
+        "diffs_accepted": s.diffs_accepted,
+        "diffs_rejected": s.diffs_rejected,
+        "diff_rollbacks": s.diff_rollbacks,
+        "baseline_regressions": s.baseline_regressions,
+    })
+}
+
+#[tauri::command]
+pub fn self_learning_status(
+    state: tauri::State<HostState>,
+    prompt: Option<String>,
+) -> Value {
+    let guard = state.guard();
+    let store = LearnedPatternsStore::load_or_default(&guard, &state.workspace_root);
+    let summary = learned_summary_json(&store);
+    let locale = winengine_core::hindi_locale::detect_locale(
+        prompt.as_deref().unwrap_or("self learning status"),
+    );
+    let docs = WebWorkflowStore::load_or_default(&guard, &state.workspace_root).entries.len();
+    let auto_status = core_auto_learning_status(&guard, &state.workspace_root);
+    let message = format!(
+        "{}\n- Mined AST repair rules: {}\n- Verified dataset samples: {} (train: {}, val: {})\n- Active session turns: {}",
+        winengine_core::self_improvement::format_self_learning_status_with_docs(&store, locale, docs),
+        auto_status.mined_rules_count,
+        auto_status.dataset.verified_total,
+        auto_status.dataset.train_count,
+        auto_status.dataset.val_count,
+        auto_status.session_turn_count,
+    );
+    json!({
+        "summary": summary,
+        "message": message,
+    })
+}
+
+#[tauri::command]
+pub fn record_typo_correction(
+    state: tauri::State<HostState>,
+    typo: String,
+    canonical: String,
+    confirmed: bool,
+) -> Result<Value, String> {
+    let guard = state.guard();
+    let mut store = LearnedPatternsStore::load_or_default(&guard, &state.workspace_root);
+    store.record_typo_correction(&typo, &canonical, confirmed);
+    store.save(&guard, &state.workspace_root)?;
+    Ok(learned_summary_json(&store))
+}
+
+#[tauri::command]
+pub fn record_rejected_intent(
+    state: tauri::State<HostState>,
+    prompt_pattern: String,
+    wrong_intent: String,
+    preferred_intent: String,
+) -> Result<Value, String> {
+    let guard = state.guard();
+    let mut store = LearnedPatternsStore::load_or_default(&guard, &state.workspace_root);
+    store.record_rejected_intent(&prompt_pattern, &wrong_intent, &preferred_intent);
+    store.save(&guard, &state.workspace_root)?;
+    Ok(learned_summary_json(&store))
+}
+
+#[tauri::command]
+pub fn record_diff_decision(
+    state: tauri::State<HostState>,
+    decision: DiffFeedbackDecision,
+    scope: String,
+) -> Result<Value, String> {
+    let guard = state.guard();
+    record_diff_review_feedback(&guard, &state.workspace_root, decision, &scope);
+    let store = LearnedPatternsStore::load_or_default(&guard, &state.workspace_root);
+    Ok(learned_summary_json(&store))
+}
+
+#[tauri::command]
+pub fn record_baseline_regression(
+    state: tauri::State<HostState>,
+    metric_name: String,
+    detail_note: String,
+) -> Result<Value, String> {
+    let guard = state.guard();
+    let mut store = LearnedPatternsStore::load_or_default(&guard, &state.workspace_root);
+    store.record_baseline_regression(&metric_name, &detail_note);
+    store.save(&guard, &state.workspace_root)?;
+    Ok(learned_summary_json(&store))
+}
+
+#[tauri::command]
+pub fn get_latest_thinking(state: tauri::State<HostState>) -> Option<ThinkingReport> {
+    let guard = state.guard();
+    load_latest_thinking(&guard, &state.workspace_root)
+}
+
+#[tauri::command]
+pub fn get_auto_learning_status(state: tauri::State<HostState>) -> AutoLearningStatus {
+    let guard = state.guard();
+    core_auto_learning_status(&guard, &state.workspace_root)
+}
+
+#[tauri::command]
+pub async fn run_self_search_upgrade(
+    app: tauri::AppHandle,
+    extra_keywords: Option<Vec<String>>,
+) -> Result<SelfSearchUpgradeReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<HostState>();
+        let root = &state.workspace_root;
+        let guard = state.guard();
+        let (workspace, _) = active(root, &guard)?;
+        let files = collect_auditable_files(&guard, root, &workspace)?;
+        let keywords = extra_keywords.unwrap_or_default();
+        core_self_search_upgrade(&guard, root, &files, &keywords, &GithubFetcher)
+    })
+    .await
+    .map_err(|_| "Could not run self-search upgrade.".to_owned())?
+}
+
+#[tauri::command]
+pub fn get_dataset_stats(state: tauri::State<HostState>) -> DatasetStats {
+    dataset_stats(&state.workspace_root)
 }

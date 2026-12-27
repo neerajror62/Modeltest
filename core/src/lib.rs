@@ -254,3 +254,9 @@ pub mod verified_recorder;
 
 #[path = "../memory_log/auto_learn.rs"]
 pub mod auto_learn;
+
+#[path = "../model_core/thinking_engine.rs"]
+pub mod thinking_engine;
+
+#[path = "../model_core/auto_learning_engine.rs"]
+pub mod auto_learning_engine;

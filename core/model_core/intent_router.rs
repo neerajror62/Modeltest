@@ -990,6 +990,8 @@ fn is_improve_project_request(trimmed: &str, lower: &str) -> bool {
         "code improve kaise",
         "improve kaise karein",
         "improve kaise kare",
+        "improve karne",
+        "project ko improve",
         "project sudharo",
         "sudhar karein",
     ]
@@ -2076,12 +2078,12 @@ pub fn parse_user_intent(prompt: &str, ctx: &IntentContext<'_>) -> Result<UserIn
         return Ok(UserIntent::DeepExplain);
     }
 
-    if is_idea_brainstorm_request(trimmed, &lower) {
-        return Ok(UserIntent::IdeaBrainstorm);
-    }
-
     if is_improve_project_request(trimmed, &lower) {
         return Ok(UserIntent::ImproveProject);
+    }
+
+    if is_idea_brainstorm_request(trimmed, &lower) {
+        return Ok(UserIntent::IdeaBrainstorm);
     }
 
     if is_workflow_learn_request(trimmed, &lower, &validated_paths) {

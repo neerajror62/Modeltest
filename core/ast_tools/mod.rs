@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
+const MAX_STDERR: u64 = 4 * 1024;
 const MAX_SOURCE: u64 = 512 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +62,21 @@ impl AstTools {
         }
     }
 
+    /// Checks whether the configured `ast-grep` binary can be launched.
+    pub fn is_available(&self) -> bool {
+        let Ok(cwd) = tempfile::tempdir() else {
+            return false;
+        };
+        Command::new(&self.binary)
+            .arg("--version")
+            .current_dir(cwd.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
     fn exec(&self, args: &[String]) -> Result<Vec<Value>, AstError> {
         // A neutral directory, so a workspace `sgconfig.yml` cannot load
         // native grammar libraries into the process.
@@ -70,14 +86,20 @@ impl AstTools {
             .current_dir(cwd.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| AstError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(AstError::Unavailable)?;
-        let reader = std::thread::spawn(move || {
+        let stderr = child.stderr.take().ok_or(AstError::Unavailable)?;
+        let out_reader = std::thread::spawn(move || {
             let mut out = String::new();
             let _ = stdout.take(MAX_OUTPUT).read_to_string(&mut out);
             out
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut err = String::new();
+            let _ = stderr.take(MAX_STDERR).read_to_string(&mut err);
+            err
         });
         let started = Instant::now();
         while child
@@ -88,14 +110,35 @@ impl AstTools {
             if started.elapsed() > self.timeout {
                 let _ = child.kill();
                 let _ = child.wait();
+                // Wait briefly for closed pipes to flush so threads don't accumulate.
+                let grace = Instant::now();
+                while (!out_reader.is_finished() || !err_reader.is_finished())
+                    && grace.elapsed() < Duration::from_millis(250)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if out_reader.is_finished() {
+                    let _ = out_reader.join();
+                }
+                if err_reader.is_finished() {
+                    let _ = err_reader.join();
+                }
                 return Err(AstError::TimedOut);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         // Exit code 1 also means "no match" or "errors found": trust the JSON.
-        let out = reader.join().unwrap_or_default();
-        serde_json::from_str(out.trim())
-            .map_err(|_| AstError::Failed("ast-grep returned no JSON (bad pattern or rule?)".into()))
+        let out = out_reader.join().unwrap_or_default();
+        let err = err_reader.join().unwrap_or_default();
+        serde_json::from_str(out.trim()).map_err(|_| {
+            let detail = err.trim();
+            if detail.is_empty() {
+                AstError::Failed("ast-grep returned no JSON (bad pattern or rule?)".into())
+            } else {
+                let short: String = detail.chars().take(240).collect();
+                AstError::Failed(format!("ast-grep returned no JSON: {short}"))
+            }
+        })
     }
 
     fn checked(guard: &PathGuard, file: &Path) -> Result<String, AstError> {
@@ -133,8 +176,7 @@ impl AstTools {
         replacement: &str,
     ) -> Result<Preview, AstError> {
         let file = Self::checked(guard, file)?;
-        let mut content =
-            std::fs::read(&file).map_err(|e| AstError::Failed(e.to_string()))?;
+        let mut content = std::fs::read(&file).map_err(|e| AstError::Failed(e.to_string()))?;
         let out = self.exec(&[
             "run".into(),
             format!("--pattern={pattern}"),
@@ -223,6 +265,7 @@ mod tests {
     fn missing_binary_and_outside_paths_are_reported() {
         let (_dir, guard, file) = fixture();
         let tools = AstTools::new("no-such-ast-grep");
+        assert!(!tools.is_available());
         assert_eq!(tools.outline(&guard, &file), Err(AstError::Unavailable));
         assert_eq!(
             tools.outline(&guard, Path::new("/etc/hostname")),
@@ -233,11 +276,11 @@ mod tests {
     #[test]
     fn outline_rewrite_preview_and_scan() {
         let tools = AstTools::default();
+        if !tools.is_available() {
+            return eprintln!("SKIPPED: ast-grep not installed");
+        }
         let (dir, guard, file) = fixture();
-        let symbols = match tools.outline(&guard, &file) {
-            Err(AstError::Unavailable) => return eprintln!("SKIPPED: ast-grep not installed"),
-            result => result.unwrap(),
-        };
+        let symbols = tools.outline(&guard, &file).unwrap();
         assert!(symbols.iter().any(|s| s.name == "add" && s.line == 2));
 
         let preview = tools

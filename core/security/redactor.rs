@@ -1,6 +1,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::path_guard::resolve_canonical;
 
@@ -11,6 +12,85 @@ pub struct RedactionResult {
     pub categories: Vec<String>,
 }
 
+struct CompiledPattern {
+    category: &'static str,
+    regex: Regex,
+    replacement: &'static str,
+}
+
+fn secret_patterns() -> &'static [CompiledPattern] {
+    static PATTERNS: OnceLock<Vec<CompiledPattern>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let specs: &[(&'static str, &'static str, &'static str)] = &[
+            (
+                "private_key",
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+            (
+                "secret_key",
+                r"\b(sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b",
+                "[REDACTED_SECRET]",
+            ),
+            (
+                "jwt_token",
+                r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+                "[REDACTED_JWT]",
+            ),
+            (
+                "bearer_token",
+                r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}",
+                "Bearer [REDACTED_TOKEN]",
+            ),
+            (
+                "env_secret",
+                r#"(?i)\b(API_?KEY|SECRET_?KEY|ACCESS_?TOKEN|AWS_SECRET_ACCESS_KEY|PASSWD|PASSWORD|SECRET|TOKEN|PRIVATE_?KEY)\s*[:=]\s*['"]?[^\s'"]{6,}['"]?"#,
+                "$1=[REDACTED_SECRET]",
+            ),
+            (
+                "typed_secret",
+                r#"(?i)(?:password|passwd|secret|token|api_?key)[^\n]{0,40}?[:=]\s*["'][^"']{6,}["']"#,
+                "[REDACTED_SECRET]",
+            ),
+        ];
+        specs
+            .iter()
+            .filter_map(|(category, pat, replacement)| {
+                Regex::new(pat).ok().map(|regex| CompiledPattern {
+                    category,
+                    regex,
+                    replacement,
+                })
+            })
+            .collect()
+    })
+}
+
+fn email_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").ok()
+    })
+    .as_ref()
+}
+
+/// Shared sensitivity check used by both log redaction and verified dataset gating.
+/// When `include_email` is true, email addresses also count as sensitive personal data.
+pub fn contains_sensitive_data(
+    input: &str,
+    restricted_paths: &[String],
+    workspace_root: &Path,
+    include_email: bool,
+) -> bool {
+    if secret_patterns().iter().any(|p| p.regex.is_match(input)) {
+        return true;
+    }
+    if include_email && email_regex().is_none_or(|re| re.is_match(input)) {
+        return true;
+    }
+    redact_text(input, restricted_paths, workspace_root).redaction_count > 0
+}
+
 /// Strips API secrets, bearer tokens, and restricted filesystem paths from
 /// logs, stdout/stderr, audit records, and external AI pre-check prompts.
 pub fn redact_text(input: &str, restricted_paths: &[String], workspace_root: &Path) -> RedactionResult {
@@ -18,20 +98,17 @@ pub fn redact_text(input: &str, restricted_paths: &[String], workspace_root: &Pa
     let mut count = 0usize;
     let mut categories: Vec<String> = Vec::new();
 
-    let patterns: &[(&str, &str, &str)] = &[
-        ("secret_key", r"\b(sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED_SECRET]"),
-        ("bearer_token", r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{16,}", "Bearer [REDACTED_TOKEN]"),
-        ("env_secret", r#"(?i)\b(API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD|PRIVATE_KEY)\s*[:=]\s*['"]?[^\s'"]{6,}['"]?"#, "$1=[REDACTED_SECRET]"),
-    ];
-
-    for (cat, pat, replacement) in patterns {
-        if let Ok(re) = Regex::new(pat) {
-            let matches = re.find_iter(&out).count();
-            if matches > 0 {
-                count += matches;
-                categories.push((*cat).to_string());
-                out = re.replace_all(&out, *replacement).into_owned();
+    for pattern in secret_patterns() {
+        let matches = pattern.regex.find_iter(&out).count();
+        if matches > 0 {
+            count += matches;
+            if !categories.iter().any(|c| c == pattern.category) {
+                categories.push(pattern.category.to_string());
             }
+            out = pattern
+                .regex
+                .replace_all(&out, pattern.replacement)
+                .into_owned();
         }
     }
 

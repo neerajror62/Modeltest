@@ -2,6 +2,8 @@ node_modules/
 build/
 dist/
 coverage/
+target/
+core/Cargo.lock
 .DS_Store
 *.log
 .env*
@@ -14,5 +16,8 @@ coverage/
 /local_paths/batch_plans/*
 !/local_paths/batch_plans/.gitkeep
 
-# local training data
+# Local runtime backups and training data
 memory/
+local_paths/backups/*.bak
+local_paths/backups/self_improve/
+local_paths/logs/audit.ndjson

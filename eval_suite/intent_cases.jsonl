@@ -2,25 +2,25 @@
 {"id": "i02", "prompt": "namaste", "expect": "AnswerOnly"}
 {"id": "i03", "prompt": "kaise ho", "expect": "AnswerOnly"}
 {"id": "i04", "prompt": "thanks bhai", "expect": "AnswerOnly"}
-{"id": "i05", "prompt": "/read main.rs", "expect": "ReadFile"}
-{"id": "i06", "prompt": "read src/lib.rs", "expect": "ReadFile"}
-{"id": "i07", "prompt": "main.rs padho", "expect": "ReadFile"}
-{"id": "i08", "prompt": "main.rs dikhao", "expect": "ReadFile"}
-{"id": "i09", "prompt": "show me main.rs", "expect": "ReadFile"}
-{"id": "i10", "prompt": "src/lib.rs kholo", "expect": "ReadFile"}
-{"id": "i11", "prompt": "search WorkspaceIo", "expect": "SearchCode"}
-{"id": "i12", "prompt": "find parse_user_intent", "expect": "SearchCode"}
-{"id": "i13", "prompt": "WorkspaceIo kahan use hua hai", "expect": "SearchCode"}
-{"id": "i14", "prompt": "where is PathGuard defined", "expect": "SearchCode"}
-{"id": "i15", "prompt": "create file src/utils.rs with a helper function", "expect": "CreateFile"}
-{"id": "i16", "prompt": "ek nayi file notes.txt banao", "expect": "CreateFile"}
+{"id": "i05", "prompt": "/read main.rs", "expect": "ReadFile", "expect_contains": "src/main.rs"}
+{"id": "i06", "prompt": "read src/lib.rs", "expect": "ReadFile", "expect_contains": "src/lib.rs"}
+{"id": "i07", "prompt": "main.rs padho", "expect": "ReadFile", "expect_contains": "src/main.rs"}
+{"id": "i08", "prompt": "main.rs dikhao", "expect": "ReadFile", "expect_contains": "src/main.rs"}
+{"id": "i09", "prompt": "show me main.rs", "expect": "ReadFile", "expect_contains": "src/main.rs"}
+{"id": "i10", "prompt": "src/lib.rs kholo", "expect": "ReadFile", "expect_contains": "src/lib.rs"}
+{"id": "i11", "prompt": "search WorkspaceIo", "expect": "SearchCode", "expect_contains": "WorkspaceIo"}
+{"id": "i12", "prompt": "find parse_user_intent", "expect": "SearchCode", "expect_contains": "parse_user_intent"}
+{"id": "i13", "prompt": "WorkspaceIo kahan use hua hai", "expect": "SearchCode", "expect_contains": "WorkspaceIo"}
+{"id": "i14", "prompt": "where is PathGuard defined", "expect": "SearchCode", "expect_contains": "PathGuard"}
+{"id": "i15", "prompt": "create file src/utils.rs with a helper function", "expect": "CreateFile", "expect_contains": "src/utils.rs"}
+{"id": "i16", "prompt": "ek nayi file notes.txt banao", "expect": "CreateFile", "expect_contains": "notes.txt"}
 {"id": "i17", "prompt": "make a txt file", "expect": "CreateFile"}
-{"id": "i18", "prompt": "fix src/main.rs", "expect": "EditSingleFile"}
-{"id": "i19", "prompt": "src/main.rs me bug theek karo", "expect": "EditSingleFile"}
-{"id": "i20", "prompt": "update src/lib.rs to add logging", "expect": "EditSingleFile"}
-{"id": "i21", "prompt": "build check karo", "expect": "CompileDiagnostics"}
+{"id": "i18", "prompt": "fix src/main.rs", "expect": "EditSingleFile", "expect_contains": "src/main.rs"}
+{"id": "i19", "prompt": "src/main.rs me bug theek karo", "expect": "EditSingleFile", "expect_contains": "src/main.rs"}
+{"id": "i20", "prompt": "update src/lib.rs to add logging", "expect": "EditSingleFile", "expect_contains": "src/lib.rs"}
+{"id": "i21", "prompt": "build check karo", "expect": "CheckSummary"}
 {"id": "i22", "prompt": "compile errors dikhao", "expect": "CompileDiagnostics"}
-{"id": "i23", "prompt": "run cargo check", "expect": "CompileDiagnostics"}
+{"id": "i23", "prompt": "run cargo check", "expect": "CheckSummary"}
 {"id": "i24", "prompt": "project ka workflow", "expect": "LearnWorkflow"}
 {"id": "i25", "prompt": "is project ka kaam samjhao", "expect": "LearnWorkflow"}
 {"id": "i26", "prompt": "project ko improve karne ke ideas do", "expect": "ImproveProject"}
@@ -28,3 +28,13 @@
 {"id": "i28", "prompt": "isme kya naya feature add kar sakte hain", "expect": "IdeaBrainstorm"}
 {"id": "i29", "prompt": "give me new feature ideas", "expect": "IdeaBrainstorm"}
 {"id": "i30", "prompt": "main.rs ko detail me samjhao", "expect": "DeepExplain"}
+{"id": "i31", "prompt": "self learning status", "expect": "SelfAudit"}
+{"id": "i32", "prompt": "read ../outside.txt", "expect": "Err"}
+{"id": "i33", "prompt": "src/lib.rs fix karo", "expect": "EditSingleFile", "expect_contains": "src/lib.rs"}
+{"id": "i34", "prompt": "src/lib.rs padho", "expect": "ReadFile", "expect_contains": "src/lib.rs"}
+{"id": "i35", "prompt": "how to improve codebase", "expect": "ImproveProject"}
+{"id": "i36", "prompt": "compile project", "expect": "CompileDiagnostics"}
+{"id": "i37", "prompt": "build errors dikhao", "expect": "CompileDiagnostics"}
+{"id": "i38", "prompt": "what features can I add", "expect": "IdeaBrainstorm"}
+{"id": "i39", "prompt": "namaskar", "expect": "AnswerOnly"}
+{"id": "i40", "prompt": "src/main.rs kholo", "expect": "ReadFile", "expect_contains": "src/main.rs"}

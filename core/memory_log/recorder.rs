@@ -1,6 +1,6 @@
-//! Connects the app's approved batch edits to verification and the dataset.
-//! Off unless `config/safety.toml` has `record_verified = true`, because
-//! verification runs the project's build scripts and tests.
+//! Connects the app's approved batch edits to verification, the dataset, and
+//! closed-loop AST repair-rule mining. Off unless `config/safety.toml` has
+//! `record_verified = true`, because verification runs project build scripts and tests.
 
 use crate::ast_tools::AstTools;
 use crate::batch_applier::PendingBatch;
@@ -8,6 +8,7 @@ use crate::language_registry::LanguageRegistry;
 use crate::path_guard::PathGuard;
 use crate::verified_log::{record, Logged, Trajectory};
 use crate::verify_pipeline::{verify, VerifyReport, VerifyRequest};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_LANGUAGES: &str = include_str!("../../config/languages.toml");
@@ -58,7 +59,8 @@ impl AppliedBatch {
         }
     }
 
-    /// Verifies the applied project once, then logs one row per changed file.
+    /// Verifies each language group present in the applied batch once, then logs
+    /// one row per changed file using its own language group's verification report.
     pub fn record(&self, guard: &PathGuard, root: &Path) -> Result<Vec<Logged>, String> {
         if !recording_enabled(root) {
             return Ok(Vec::new());
@@ -67,9 +69,9 @@ impl AppliedBatch {
             Ok(text) => LanguageRegistry::parse(&text)?,
             Err(_) => LanguageRegistry::parse(DEFAULT_LANGUAGES)?,
         };
-        let Some(first) = self.changes.first() else {
+        if self.changes.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         // Someone may have edited the files since approval: log only what was tested.
         let unchanged = || {
             self.changes.iter().all(|c| {
@@ -79,28 +81,66 @@ impl AppliedBatch {
         if !unchanged() {
             return Ok(vec![Logged::Skipped("files changed after approval")]);
         }
-        let report = verify(
-            guard,
-            &registry,
-            &AstTools::default(),
-            &VerifyRequest {
-                workspace: &self.workspace,
-                file: &first.file,
-                candidate: &first.after,
-                rule_file: None,
-                repairs: &[],
-                allow_execution: true,
-            },
-        )?;
+
+        // Verify once per language group (or per file if command uses `{file}`).
+        let mut reports_by_group: BTreeMap<String, VerifyReport> = BTreeMap::new();
+        let tools = AstTools::default();
+        for change in &self.changes {
+            let Some((language, entry)) = registry.for_file(&change.file) else {
+                continue;
+            };
+            let per_file = entry
+                .check
+                .iter()
+                .chain(entry.test.iter())
+                .any(|a| a.contains("{file}"));
+            let group_key = if per_file {
+                format!("{language}:{}", change.file)
+            } else {
+                language.to_owned()
+            };
+            if reports_by_group.contains_key(&group_key) {
+                continue;
+            }
+            let report = verify(
+                guard,
+                &registry,
+                &tools,
+                &VerifyRequest {
+                    workspace: &self.workspace,
+                    file: &change.file,
+                    candidate: &change.after,
+                    rule_file: None,
+                    repairs: &[],
+                    allow_execution: true,
+                },
+            )?;
+            reports_by_group.insert(group_key, report);
+        }
+
         if !unchanged() {
             return Ok(vec![Logged::Skipped("files changed after approval")]);
         }
+
         let files: Vec<&str> = self.changes.iter().map(|c| c.file.as_str()).collect();
         self.changes
             .iter()
             .map(|change| {
-                let Some((language, _)) = registry.for_file(&change.file) else {
+                let Some((language, entry)) = registry.for_file(&change.file) else {
                     return Ok(Logged::Skipped("unknown language"));
+                };
+                let per_file = entry
+                    .check
+                    .iter()
+                    .chain(entry.test.iter())
+                    .any(|a| a.contains("{file}"));
+                let group_key = if per_file {
+                    format!("{language}:{}", change.file)
+                } else {
+                    language.to_owned()
+                };
+                let Some(report) = reports_by_group.get(&group_key) else {
+                    return Ok(Logged::Skipped("unverified language group"));
                 };
                 let prompt = format!(
                     "{} change to {} (batch: {})",
@@ -108,7 +148,7 @@ impl AppliedBatch {
                     change.file,
                     files.join(", ")
                 );
-                record(
+                let logged = record(
                     guard,
                     root,
                     &Trajectory {
@@ -123,7 +163,18 @@ impl AppliedBatch {
                         attempts: report.attempts,
                         checks: report.checks.clone(),
                     },
-                )
+                )?;
+                if logged == Logged::Verified {
+                    let _ = crate::auto_learning_engine::mine_repair_rule_from_verified_diff(
+                        guard,
+                        root,
+                        language,
+                        &change.before,
+                        &change.after,
+                        &prompt,
+                    );
+                }
+                Ok(logged)
             })
             .collect()
     }

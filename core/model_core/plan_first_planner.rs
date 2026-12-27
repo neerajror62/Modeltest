@@ -3,7 +3,7 @@
 //! supporting both plan-only previews and plan-then-execute workflows.
 
 use crate::folder_workflow_scanner::FolderWorkflowSummary;
-use crate::hindi_locale::{detect_locale, normalize_for_intent_routing, ReplyLocale};
+use crate::hindi_locale::{normalize_for_intent_routing, ReplyLocale};
 use crate::intent_router::{IntentReject, UserIntent};
 use crate::language_detector::detect_language_spec;
 use serde::{Deserialize, Serialize};

@@ -3345,6 +3345,94 @@ export function resolveFollowUpPrompt(
   return trimmed;
 }
 
+export type RiskLevel = 'low' | 'medium' | 'high';
+
+export interface ReasoningStage {
+  stage: number;
+  key: string;
+  title: string;
+  summary: string;
+  highlights: string[];
+}
+
+export interface ThinkingReport {
+  id: string;
+  prompt_summary: string;
+  locale: string;
+  resolved_prompt: string;
+  intent_kind: string;
+  confidence: number;
+  risk_level: RiskLevel;
+  negated_or_guarded: boolean;
+  blocked_reason: string | null;
+  critique_notes: string[];
+  refined_plan: string[];
+  reflection_lesson: string | null;
+  stages: ReasoningStage[];
+  created_at_ms: number;
+}
+
+export interface DatasetStats {
+  verified_total: number;
+  rejected_total: number;
+  train_count: number;
+  val_count: number;
+  by_language: Record<string, number>;
+  by_human_lang: Record<string, number>;
+  malformed_lines: number;
+}
+
+export interface MinedRepairRule {
+  id: string;
+  language: string;
+  pattern: string;
+  replacement: string;
+  source_prompt: string;
+  verified_hits: number;
+  confidence: number;
+  created_at_ms: number;
+}
+
+export interface AutoLearningStatus {
+  weights_frozen: boolean;
+  self_improvement_enabled: boolean;
+  training_internet_enabled: boolean;
+  mined_rules_count: number;
+  session_turn_count: number;
+  active_file: string | null;
+  last_error_code: string | null;
+  dataset: DatasetStats;
+  recent_rules: MinedRepairRule[];
+  latest_thinking_id: string | null;
+}
+
+export interface SelfSearchFinding {
+  id: string;
+  category: string;
+  title: string;
+  target_path: string;
+  line: number;
+  rationale: string;
+  old_snippet: string | null;
+  new_snippet: string | null;
+  score: number;
+}
+
+export interface AutoLearnReport {
+  internet_enabled: boolean;
+  learned: string[];
+  skipped: string[];
+  errors: string[];
+  notes: string[];
+}
+
+export interface SelfSearchUpgradeReport {
+  internal_findings: SelfSearchFinding[];
+  staged_proposals: number;
+  external_learn: AutoLearnReport;
+  status: AutoLearningStatus;
+}
+
 export const hostBridge = {
   getSnapshot: () => invokeDesktop<HostSnapshot>('get_snapshot'),
   pickLocalFolder: () =>
@@ -3363,22 +3451,22 @@ export const hostBridge = {
     invokeDesktop<BatchReviewStatus>('resolve_batch_review', { revision, apply, dirtyPaths }),
 
   getSelfLearningStatus: (prompt = 'self learning status') =>
-    callWebHost<SelfLearningStatusReply>('self_learning_status', { prompt }),
+    invokeDesktop<SelfLearningStatusReply>('self_learning_status', { prompt }),
   recordTypoCorrection: (typo: string, canonical: string, confirmed = true) =>
-    callWebHost<SelfLearningSummary>('record_typo_correction', { typo, canonical, confirmed }),
+    invokeDesktop<SelfLearningSummary>('record_typo_correction', { typo, canonical, confirmed }),
   recordRejectedIntent: (promptPattern: string, wrongIntent: string, preferredIntent: string) =>
-    callWebHost<SelfLearningSummary>('record_rejected_intent', {
+    invokeDesktop<SelfLearningSummary>('record_rejected_intent', {
       promptPattern,
       wrongIntent,
       preferredIntent,
     }),
   recordDiffDecision: (decision: DiffFeedbackDecision, scope: string) =>
-    callWebHost<SelfLearningSummary>('record_diff_decision', { decision, scope }),
+    invokeDesktop<SelfLearningSummary>('record_diff_decision', { decision, scope }),
   recordBaselineRegression: (metricName: string, detailNote: string) =>
-    callWebHost<SelfLearningSummary>('record_baseline_regression', { metricName, detailNote }),
+    invokeDesktop<SelfLearningSummary>('record_baseline_regression', { metricName, detailNote }),
 
   getSelfImprovementEnabled: () =>
-    callWebHost<boolean>('get_self_improvement_enabled'),
+    invokeDesktop<boolean>('get_self_improvement_enabled'),
   setSelfImprovementEnabled: (enabled: boolean) =>
     invokeDesktop<SelfImprovementsState>('set_self_improvement_enabled', { enabled }),
   getSelfImprovementsState: () =>
@@ -3395,6 +3483,15 @@ export const hostBridge = {
     invokeDesktop<SelfImprovementsState>('apply_self_improvement_proposal', { proposalId }),
   dismissSelfImprovementProposal: (proposalId: string) =>
     invokeDesktop<SelfImprovementsState>('dismiss_self_improvement_proposal', { proposalId }),
+
+  getLatestThinking: () =>
+    invokeDesktop<ThinkingReport | null>('get_latest_thinking'),
+  getAutoLearningStatus: () =>
+    invokeDesktop<AutoLearningStatus>('get_auto_learning_status'),
+  runSelfSearchUpgrade: (extraKeywords?: string[]) =>
+    invokeDesktop<SelfSearchUpgradeReport>('run_self_search_upgrade', { extraKeywords }),
+  getDatasetStats: () =>
+    invokeDesktop<DatasetStats>('get_dataset_stats'),
 
   getTrainingInternetEnabled: () =>
     invokeDesktop<boolean>('get_training_internet_enabled'),

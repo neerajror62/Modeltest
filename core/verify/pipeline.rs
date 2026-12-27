@@ -5,7 +5,7 @@
 //! The copy is NOT an OS sandbox: build scripts and tests are real programs.
 //! They run only when the caller sets `allow_execution`.
 
-use crate::ast_tools::{AstError, AstTools};
+use crate::ast_tools::AstTools;
 use crate::cmd_session::{run_cmd_session, CmdSessionRequest};
 use crate::edit_plan::is_project_relative;
 use crate::language_registry::LanguageRegistry;
@@ -44,7 +44,7 @@ pub enum Verdict {
     Unverified(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VerifyReport {
     pub verdict: Verdict,
     pub content: String,
@@ -90,7 +90,11 @@ fn error_spans(output: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut spans = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("error") || line.contains("panicked at") {
+        if line.starts_with("error")
+            || line.contains("panicked at")
+            || line.contains("SyntaxError")
+            || line.contains("syntax error")
+        {
             let location = lines.get(i + 1).map_or("", |l| l.trim());
             let span: String = format!("{line} {location}").chars().take(240).collect();
             if seen.insert(span.clone()) {
@@ -105,6 +109,18 @@ fn error_spans(output: &str) -> Vec<String> {
         spans.push("The command failed without a recognised error line.".into());
     }
     spans
+}
+
+fn expand_args(args: &[String], rel_file: &str) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            if arg == "{file}" {
+                rel_file.to_owned()
+            } else {
+                arg.replace("{file}", rel_file)
+            }
+        })
+        .collect()
 }
 
 fn run_stages(
@@ -143,15 +159,16 @@ fn run_stages(
         return Verdict::Unverified("Running build commands was not allowed.".into());
     }
     for (label, command) in [("check", &language.check), ("test", &language.test)] {
-        let Some((binary, args)) = command.split_first() else {
+        let Some((binary, raw_args)) = command.split_first() else {
             continue;
         };
+        let args = expand_args(raw_args, request.file);
         let result = run_cmd_session(
             guard,
             stage,
             &CmdSessionRequest {
                 binary: binary.clone(),
-                args: args.to_vec(),
+                args,
                 cwd: stage.to_string_lossy().into_owned(),
                 timeout_ms: 60_000,
             },
@@ -281,9 +298,7 @@ mod tests {
 
     #[test]
     fn repair_rule_fixes_a_failing_candidate() {
-        if AstTools::default().outline(&PathGuard::new("/tmp".into(), None), Path::new("/tmp/none"))
-            == Err(AstError::Unavailable)
-        {
+        if !AstTools::default().is_available() {
             return eprintln!("SKIPPED: ast-grep not installed");
         }
         let broken = GOOD.replace("{ 42 }", "{ missing }");
@@ -294,6 +309,48 @@ mod tests {
         );
         assert_eq!(report.verdict, Verdict::Passed, "{report:?}");
         assert_eq!(report.attempts, 2);
+    }
+
+    #[test]
+    fn shell_syntax_check_uses_file_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("shdemo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("ok.sh"), "echo hello\n").unwrap();
+        let registry =
+            LanguageRegistry::parse(include_str!("../../config/languages.toml")).unwrap();
+        let bad = verify(
+            &PathGuard::new(root.clone(), None),
+            &registry,
+            &AstTools::default(),
+            &VerifyRequest {
+                workspace: &project,
+                file: "ok.sh",
+                candidate: "if then\n",
+                rule_file: None,
+                repairs: &[],
+                allow_execution: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(bad.verdict, Verdict::Failed(_)), "{bad:?}");
+        let ok = verify(
+            &PathGuard::new(root, None),
+            &registry,
+            &AstTools::default(),
+            &VerifyRequest {
+                workspace: &project,
+                file: "ok.sh",
+                candidate: "echo ok\n",
+                rule_file: None,
+                repairs: &[],
+                allow_execution: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.verdict, Verdict::Passed, "{ok:?}");
+        assert_eq!(ok.checks, ["check"]);
     }
 
     #[test]

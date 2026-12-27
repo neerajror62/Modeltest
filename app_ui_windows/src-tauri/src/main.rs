@@ -36,12 +36,22 @@ fn main() {
             bridge::remove_web_workflow,
             bridge::research_web_topic,
             bridge::learn_repo_snippets,
+            bridge::get_self_improvement_enabled,
             bridge::get_self_improvements_state,
             bridge::set_self_improvement_enabled,
             bridge::run_self_improvement_check,
             bridge::record_self_correction,
             bridge::apply_self_improvement_proposal,
             bridge::dismiss_self_improvement_proposal,
+            bridge::self_learning_status,
+            bridge::record_typo_correction,
+            bridge::record_rejected_intent,
+            bridge::record_diff_decision,
+            bridge::record_baseline_regression,
+            bridge::get_latest_thinking,
+            bridge::get_auto_learning_status,
+            bridge::run_self_search_upgrade,
+            bridge::get_dataset_stats,
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {

@@ -75,7 +75,7 @@ test = []
 [languages.shell]
 tier = 1
 extensions = ["sh", "bash"]
-check = ["bash", "-n"]
+check = ["bash", "-n", "{file}"]
 test = []
 
 [languages.html]

@@ -1724,24 +1724,40 @@ pub fn resolve_with_last_turn(
     prompt: &str,
     workspace_files: &[String],
 ) -> String {
-    let Ok(memory) = MemoryLedger::load(guard, root, workspace) else {
+    let session = crate::auto_learning_engine::load_session_context(guard, root);
+    let last_from_ledger = MemoryLedger::load(guard, root, workspace)
+        .ok()
+        .and_then(|m| m.last_prompt().map(str::to_owned));
+    let last = last_from_ledger.or(session.last_prompt);
+    let Some(last) = last else {
         return prompt.to_owned();
     };
-    let Some(last) = memory.last_prompt() else {
-        return prompt.to_owned();
-    };
-    let target_file = last.split_whitespace().find_map(|word| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '_');
-        workspace_files
-            .iter()
-            .find(|f| *f == word || f.rsplit('/').next() == Some(word))
-            .cloned()
-    });
+    let target_file = last
+        .split_whitespace()
+        .find_map(|word| {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '_');
+            workspace_files
+                .iter()
+                .find(|f| *f == word || f.rsplit('/').next() == Some(word))
+                .cloned()
+        })
+        .or_else(|| {
+            session
+                .last_edited_files
+                .first()
+                .filter(|f| workspace_files.contains(f))
+                .cloned()
+        })
+        .or_else(|| {
+            session
+                .active_file
+                .filter(|f| workspace_files.contains(f))
+        });
     let history = [ShortTermTurn {
-        prompt: last.to_owned(),
-        intent_kind: String::new(),
+        prompt: last,
+        intent_kind: session.last_intent.unwrap_or_default(),
         target_file,
-        topic: None,
+        topic: session.last_topic,
     }];
     resolve_follow_up_prompt(prompt, &history)
 }
@@ -2086,6 +2102,16 @@ pub fn handle_chat_turn(
             has_diff: false,
         };
     }
+
+    let _ = crate::auto_learning_engine::record_session_turn(
+        guard,
+        workspace_root,
+        prompt,
+        &plan.intent_kind,
+        req.active_file_path.as_deref(),
+        &action.affected_files,
+        None,
+    );
 
     ChatTurnResponse {
         ok: true,
